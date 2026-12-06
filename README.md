@@ -24,15 +24,26 @@ For a getting started guide about how to use Prism see the [Documentation](https
 Download the installer from the [website](https://prism-pipeline.com/downloads/)
 (This version allows you to automatically update Prism and install new plugins)
 
-or to install Prism manually:
-* Download or clone this repository and download the [Prism dependencies](https://www.dropbox.com/scl/fi/bmgsht89nb9u04sqprzrp/Prism_dependencies_v2.0.5.zip?rlkey=wy0rtw56chky6kt1mnxnept0t&st=jkiho4o9&dl=1).
+or to install Prism manually with the development environment script (no dependency download or batch files needed):
+* Download or clone this repository.
 
-* Extract the dependencies and copy the extracted folders into the "Prism" folder of this repository.
+* Open a PowerShell window in the "Prism" folder of this repository and run:
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\Install-DevEnvironment.ps1
+  ```
+
+  The script installs [uv](https://docs.astral.sh/uv/) if it is missing, then uses it to set up
+  Python 3.11 in "Prism\Python311" and the required libraries in "Prism\PythonLibs".
+  It also downloads FFmpeg to "Prism\Tools\FFmpeg".
+  Use `-Force` to rebuild an existing environment, `-SkipFFmpeg` to skip the FFmpeg download
+  and `-IncludeOIIO` to additionally install OpenImageIO.
 
 * Now the "Prism" folder should contain the folders like:
-"Plugins", "Python313", "PythonLibs", "Scripts", ...
+"Plugins", "Python311", "PythonLibs", "Scripts", "Tools", ...
 
-* Execute the setup.bat file to launch Prism.
+* Launch Prism by running `Prism\Python311\Prism.exe Prism\Scripts\PrismCore.py`
+(or pass `-Launch` to the install script to start Prism right after the installation).
 
 ## License
 

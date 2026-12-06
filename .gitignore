@@ -1,4 +1,5 @@
 *.pyc
 Prism/Python37/
+Prism/Python311/
 Prism/PythonLibs/
-Prism/Tools/
+Prism/Tools/FFmpeg
