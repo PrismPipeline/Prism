@@ -47,7 +47,7 @@ class Prism_Nuke_Variables(object):
             core: The Prism core instance
             plugin: The plugin instance
         """
-        self.version = "v2.1.4.1"
+        self.version = "v2.1.5"
         self.pluginName = "Nuke"
         self.pluginType = "App"
         self.appShortName = "Nuke"
@@ -58,6 +58,7 @@ class Prism_Nuke_Variables(object):
         self.outputFormats = [".nk"]
         self.canBuildScene = True
         self.shotcamFormat = ".fbx"
+        self.supportsMultiMediaImport = True
         self.appColor = [160, 52, 66]
         self.platforms = ["Windows", "Linux", "Darwin"]
         self.pluginDirectory = os.path.abspath(

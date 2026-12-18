@@ -48,11 +48,15 @@ import sys
 import time
 import traceback
 import platform
+import logging
 from typing import Any, Optional, Dict, List, Tuple
 
 import hou
 
 from PrismUtils.Decorators import err_catcher as err_catcher
+
+
+logger = logging.getLogger(__name__)
 
 
 class ImageRenderClass(object):
@@ -1214,19 +1218,23 @@ class ImageRenderClass(object):
 
     @err_catcher(name=__name__)
     def goToNode(self):
-        """Navigate to and select render node in network view."""
+        """Navigate to render node, returning False if navigation is interrupted."""
         try:
             self.node.name()
         except:
             self.stateManager.showState()
             return False
 
-        self.node.setCurrent(True, clear_all_selected=True)
+        try:
+            self.node.setCurrent(True, clear_all_selected=True)
 
-        paneTab = hou.ui.paneTabOfType(hou.paneTabType.NetworkEditor)
-        if paneTab is not None:
-            paneTab.setCurrentNode(self.node)
-            paneTab.homeToSelection()
+            paneTab = hou.ui.paneTabOfType(hou.paneTabType.NetworkEditor)
+            if paneTab is not None:
+                paneTab.setCurrentNode(self.node)
+                paneTab.homeToSelection()
+        except hou.OperationInterrupted:
+            logger.debug("Render node navigation was interrupted.")
+            return False
 
     @classmethod
     def isConnectableNode(cls, node: Any) -> bool:
@@ -1568,13 +1576,17 @@ class ImageRenderClass(object):
 
     @err_catcher(name=__name__)
     def getContextStrFromEntity(self, entity):
-        """Get context string from entity data."""
+        """Get context string from entity data, indicating missing asset paths."""
         if not entity:
             return ""
 
         entityType = entity.get("type", "")
         if entityType == "asset":
-            entityName = entity.get("asset_path").replace("\\", "/")
+            assetPath = entity.get("asset_path")
+            if not isinstance(assetPath, str) or not assetPath:
+                return "Asset - Missing asset path"
+
+            entityName = assetPath.replace("\\", "/")
         elif entityType == "shot":
             entityName = self.core.entities.getShotName(entity)
         else:

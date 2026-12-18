@@ -344,7 +344,8 @@ class Products(object):
         """Get all versions matching a context specification across locations.
         
         Args:
-            context: Context dict specifying entity, product, etc.
+            context: Context dict specifying entity, product, etc. Returned
+                contexts are deep-copied, with Qt icons copied by value.
             locations: Optional dict mapping location names to paths.
             
         Returns:
@@ -374,7 +375,11 @@ class Products(object):
                 versionData += self.core.projects.getMatchingPaths(template)
 
             for data in versionData:
-                c = copy.deepcopy(ctx)
+                memo = {
+                    id(value): QIcon(value)
+                    for value in ctx.values() if isinstance(value, QIcon)
+                }
+                c = copy.deepcopy(ctx, memo)
                 c.update(data)
                 if self.getIntVersionFromVersionName(c["version"]) is None and c["version"] != "master":
                     continue
@@ -1436,8 +1441,9 @@ class Products(object):
             try:
                 shutil.rmtree(masterFolder)
             except Exception as e:
-                if self.core.pb and allowClear:
-                    self.core.pb.productBrowser.tw_versions.selectionModel().clearSelection()
+                productBrowser = getattr(self.core.pb, "productBrowser", None)
+                if productBrowser is not None and allowClear:
+                    productBrowser.tw_versions.selectionModel().clearSelection()
                     return self.deleteMasterVersion(path, errorMsg=errorMsg, allowClear=False, allowRename=allowRename)
 
                 if allowRename:
@@ -1568,7 +1574,35 @@ class Products(object):
                         return filepath
 
     @err_catcher(name=__name__)
-    def ingestProductVersion(self, files: List[str], entity: Dict[str, Any], product: str, comment: Optional[str] = None, version: Optional[str] = None, location: str = "global") -> Dict[str, Any]:
+    def getFrameNumberFromProductFilename(self, filename: str) -> Optional[str]:
+        """Read a frame number while respecting compound product extensions."""
+        base = self.core.paths.splitext(filename)[0]
+        return self.core.media.getFrameNumberFromFilename(
+            base + os.path.splitext(filename)[1]
+        )
+
+    @err_catcher(name=__name__)
+    def canRenameProductFiles(self, files: List[str]) -> bool:
+        """Allow renaming only a single file or one sequence in the same folder."""
+        if not files or not all(os.path.isfile(file) for file in files):
+            return False
+
+        if len(files) == 1:
+            return True
+
+        sequences = set()
+        for file in files:
+            frame = self.getFrameNumberFromProductFilename(file)
+            if frame is None:
+                return False
+
+            base, extension = self.core.paths.splitext(file)
+            sequences.add(base[:-len(frame)] + extension)
+
+        return len(sequences) == 1
+
+    @err_catcher(name=__name__)
+    def ingestProductVersion(self, files: List[str], entity: Dict[str, Any], product: str, comment: Optional[str] = None, version: Optional[str] = None, location: str = "global", rename: bool = False) -> Dict[str, Any]:
         """Ingest external files as a new product version.
         
         Copies files into the project structure as a new version of a product,
@@ -1581,10 +1615,16 @@ class Products(object):
             comment: Optional version comment. Auto-generated if None.
             version: Optional version number. Auto-generated if None.
             location: Storage location. Defaults to 'global'.
+            rename: Rename a single file or sequence to the project naming convention.
+                Defaults to False. Unrelated files and folders cannot be renamed.
             
         Returns:
             Dict[str, Any]: Dict with 'createdFiles' list and 'versionPath' string.
         """
+        if rename and files and not self.canRenameProductFiles(files):
+            self.core.popup("Renaming is only available when ingesting a single file or sequence.")
+            return
+
         if comment is None:
             if len(files) > 1:
                 comment = "ingested files"
@@ -1598,6 +1638,7 @@ class Products(object):
             "task": product,
             "comment": comment,
             "user": self.core.user,
+            "location": location,
         }
         basePath = self.core.paths.getExportProductBasePaths()[location]
         kwargs["entity"]["project_path"] = basePath
@@ -1610,7 +1651,18 @@ class Products(object):
         targetPath = self.generateProductPath(**kwargs)
         versionPath = os.path.dirname(targetPath)
         for file in files:
-            fileTargetPath = os.path.join(versionPath, os.path.basename(file))
+            if rename:
+                fileKwargs = kwargs.copy()
+                fileKwargs["extension"] = self.core.paths.splitext(file)[1]
+                if len(files) > 1:
+                    fileKwargs["framePadding"] = self.getFrameNumberFromProductFilename(file)
+
+                fileTargetPath = self.generateProductPath(**fileKwargs)
+                if prefFile == os.path.basename(file):
+                    prefFile = os.path.basename(fileTargetPath)
+            else:
+                fileTargetPath = os.path.join(versionPath, os.path.basename(file))
+
             if not os.path.exists(versionPath):
                 try:
                     os.makedirs(versionPath)
@@ -1649,7 +1701,7 @@ class Products(object):
         details["version"] = version
         details["comment"] = kwargs["comment"]
         if prefFile:
-            details["extension"] = os.path.splitext(prefFile)[1]
+            details["extension"] = self.core.paths.splitext(prefFile)[1]
             details["preferredFile"] = prefFile
 
         infoPath = self.getVersionInfoPathFromProductFilepath(targetPath)

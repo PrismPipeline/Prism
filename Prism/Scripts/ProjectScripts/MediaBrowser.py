@@ -80,8 +80,13 @@ class MediaBrowser(QWidget, MediaBrowser_ui.Ui_w_mediaBrowser):
         projectBrowser: Parent ProjectBrowser widget
         initialized: Whether the browser has been initialized
         oiio: OpenImageIO instance for image handling
+        identifiersUpdated: Signal emitted after queried identifiers are populated
+        versionsUpdated: Signal emitted after the current version list is populated
     """
-    
+
+    identifiersUpdated = Signal()
+    versionsUpdated = Signal()
+
     def __init__(self, core: Any, projectBrowser: Optional[Any] = None, refresh: bool = True) -> None:
         """Initialize the MediaBrowser.
         
@@ -397,25 +402,46 @@ class MediaBrowser(QWidget, MediaBrowser_ui.Ui_w_mediaBrowser):
 
         self.tw_identifier.itemSelectionChanged.connect(self.taskClicked)
         self.lw_version.itemSelectionChanged.connect(self.versionClicked)
-        self.lw_version.mmEvent = self.lw_version.mouseMoveEvent
-        self.lw_version._dragStartPos = None
-        self.lw_version._origMousePressEvent = self.lw_version.mousePressEvent
+        for widget in (self.tw_identifier, self.lw_version):
+            widget.setDragEnabled(True)
+            widget._dragStartPos = None
+            widget._mediaDragStarted = False
+            widget._origMousePressEvent = widget.mousePressEvent
+            widget.mmEvent = widget.mouseMoveEvent
+            widget._origMouseReleaseEvent = widget.mouseReleaseEvent
 
-        def _lw_version_mousePressEvent(event):
-            self.lw_version._dragStartPos = event.pos()
-            self.lw_version._origMousePressEvent(event)
+            def _mousePressEvent(event, widget=widget):
+                widget._dragStartPos = None
+                widget._mediaDragStarted = False
+                if (
+                    event.button() == Qt.LeftButton
+                    and widget.itemAt(event.pos()) is not None
+                    and not (event.modifiers() & Qt.ShiftModifier)
+                ):
+                    widget._dragStartPos = event.pos()
+                widget._origMousePressEvent(event)
 
-        def _lw_version_mouseMoveEvent(event):
-            if (
-                self.lw_version._dragStartPos is not None
-                and (event.pos() - self.lw_version._dragStartPos).manhattanLength() >= 30
-            ):
-                self.w_preview.mediaPlayer.mouseDrag(event, self.lw_version)
-            else:
-                self.lw_version.mmEvent(event)
+            def _mouseMoveEvent(event, widget=widget):
+                if widget._dragStartPos is not None and event.buttons() == Qt.LeftButton:
+                    if (
+                        not widget._mediaDragStarted
+                        and (event.pos() - widget._dragStartPos).manhattanLength() >= 30
+                    ):
+                        widget._mediaDragStarted = True
+                        self.w_preview.mediaPlayer.dragMedia(Qt.CopyAction | Qt.MoveAction)
+                    event.accept()
+                    return
 
-        self.lw_version.mousePressEvent = _lw_version_mousePressEvent
-        self.lw_version.mouseMoveEvent = _lw_version_mouseMoveEvent
+                widget.mmEvent(event)
+
+            def _mouseReleaseEvent(event, widget=widget):
+                widget._dragStartPos = None
+                widget._mediaDragStarted = False
+                widget._origMouseReleaseEvent(event)
+
+            widget.mousePressEvent = _mousePressEvent
+            widget.mouseMoveEvent = _mouseMoveEvent
+            widget.mouseReleaseEvent = _mouseReleaseEvent
         self.lw_version.itemDoubleClicked.connect(self.onVersionDoubleClicked)
         self.tw_identifier.customContextMenuRequested.connect(
             lambda x: self.rclList(x, self.tw_identifier)
@@ -737,6 +763,7 @@ class MediaBrowser(QWidget, MediaBrowser_ui.Ui_w_mediaBrowser):
             restoreSelection: If True, attempt to restore previously selected task
             restoreVersionSelection: If True, attempt to restore previously selected version
         """
+        identifiersLoaded = mediaTasks is not None
         if mediaTasks is None:
             self.identifierRefreshId += 1
             refreshId = self.identifierRefreshId
@@ -894,6 +921,11 @@ class MediaBrowser(QWidget, MediaBrowser_ui.Ui_w_mediaBrowser):
 
         if not wasBlocked:
             self.tw_identifier.blockSignals(False)
+
+        if identifiersLoaded:
+            self.identifiersUpdated.emit()
+
+        if not wasBlocked:
             self.updateVersions(restoreSelection=restoreVersionSelection)
 
     @err_catcher(name=__name__)
@@ -1082,6 +1114,8 @@ class MediaBrowser(QWidget, MediaBrowser_ui.Ui_w_mediaBrowser):
         if not wasBlocked:
             self.lw_version.blockSignals(False)
             self.versionClicked()
+
+        self.versionsUpdated.emit()
 
     @err_catcher(name=__name__)
     def getSelectedContexts(self) -> List[Dict[str, Any]]:
@@ -2267,7 +2301,7 @@ class MediaBrowser(QWidget, MediaBrowser_ui.Ui_w_mediaBrowser):
         if len(sTasks) > 1:
             for identifierItem in sTasks:
                 identifier = identifierItem.data(0, Qt.UserRole)
-                if not identifier:
+                if not identifier or identifier.get("isGroup") or identifier.get("isTypeGroup"):
                     continue
 
                 versions = self.core.mediaProducts.getVersionsFromIdentifier(
@@ -3228,7 +3262,7 @@ class MediaPlayer(QWidget):
 
     @err_catcher(name=__name__)
     def sliderChanged(self, val: int) -> None:
-        """Handle timeline slider value change.
+        """Update timeline position, loading an image only when its frame changes.
         
         Args:
             val: New slider value
@@ -3236,6 +3270,7 @@ class MediaPlayer(QWidget):
         if not self.seq:
             return
 
+        previousFrame = self.getCurrentFrame()
         time = int(val / self.sl_preview.maximum() * self.timeline.duration())
         if time == self.timeline.duration():
             time -= 1
@@ -3243,7 +3278,9 @@ class MediaPlayer(QWidget):
         self.timeline.blockSignals(True)
         self.timeline.setCurrentTime(time)
         self.timeline.blockSignals(False)
-        self.changeImage_threaded(self.getCurrentFrame())
+        frame = self.getCurrentFrame()
+        if frame != previousFrame:
+            self.changeImage_threaded(frame)
 
     @err_catcher(name=__name__)
     def onCurrentChanged(self, value: int) -> None:
@@ -4359,8 +4396,13 @@ class MediaPlayer(QWidget):
 
         rcmenu = QMenu(self)
 
-        if len(self.seq) > 0 and hasattr(self.core.appPlugin, "importImages"):
+        if hasattr(self.core.appPlugin, "importImages") and (
+            self.seq or getattr(self.core.appPlugin, "supportsMultiMediaImport", False)
+        ):
             impAct = QAction("Import Media...", self)
+            impAct.setToolTip(
+                "Import selected versions, or the latest available version of each selected identifier."
+            )
             impAct.triggered.connect(lambda: self.core.appPlugin.importImages(mediaBrowser=self))
             rcmenu.addAction(impAct)
 
@@ -4593,6 +4635,11 @@ class MediaPlayer(QWidget):
         if self.slStop:
             self.setTimelinePaused(False)
 
+    def getPreviewDropFiles(self, mimeData: Any) -> List[str]:
+        """Return local file paths, ignoring empty and nonlocal drag URLs."""
+        paths = [url.toLocalFile() for url in mimeData.urls() if url.isLocalFile()]
+        return [os.path.normpath(path) for path in paths if path]
+
     @err_catcher(name=__name__)
     def previewDragEnterEvent(self, e: Any) -> None:
         """Handle drag enter event for preview label.
@@ -4600,8 +4647,9 @@ class MediaPlayer(QWidget):
         Args:
             e: Drag enter event
         """
-        if e.mimeData().hasUrls():
-            dragPath = os.path.normpath(e.mimeData().urls()[0].toLocalFile())
+        files = self.getPreviewDropFiles(e.mimeData())
+        if files:
+            dragPath = files[0]
             if self.seq:
                 path = os.path.dirname(self.seq[0])
             else:
@@ -4621,7 +4669,7 @@ class MediaPlayer(QWidget):
         Args:
             e: Drag move event
         """
-        if e.mimeData().hasUrls():
+        if self.getPreviewDropFiles(e.mimeData()):
             e.accept()
             self.l_preview.setStyleSheet(
                 "QWidget { border-style: dashed; border-color: rgb(100, 200, 100);  border-width: 2px; }"
@@ -4647,14 +4695,12 @@ class MediaPlayer(QWidget):
         Args:
             e: Drop event
         """
-        if e.mimeData().hasUrls():
+        files = self.getPreviewDropFiles(e.mimeData())
+        if files:
             self.l_preview.setStyleSheet("QWidget { border-style: dashed; border-color: rgba(0, 0, 0, 0);  border-width: 2px; }")
             e.setDropAction(Qt.LinkAction)
             e.accept()
 
-            files = [
-                os.path.normpath(str(url.toLocalFile())) for url in e.mimeData().urls()
-            ]
             entity = self.origin.getCurrentEntity()
             self.origin.ingestMediaToSelection(entity, files)
         else:
@@ -4761,6 +4807,15 @@ class MediaPlayer(QWidget):
         if event.buttons() != Qt.LeftButton:
             return
 
+        self.dragMedia()
+
+    @err_catcher(name=__name__)
+    def dragMedia(self, supportedActions: Any = Qt.CopyAction | Qt.MoveAction) -> None:
+        """Drag selected versions or each selected identifier's latest media.
+
+        Ctrl drags context folders instead of media files. Used by the preview
+        and the identifier/version views' threshold-based drag handling.
+        """
         contexts = self.getCurRenders()
         urlList = []
         mods = QApplication.keyboardModifiers()
@@ -4769,7 +4824,7 @@ class MediaPlayer(QWidget):
                 url = os.path.normpath(context["path"])
                 urlList.append(url)
             else:
-                imgSrc = self.getFilesFromContext(context)
+                imgSrc = self.getMediaFilesFromContext(context)
                 for k in imgSrc:
                     url = os.path.normpath(k)
                     urlList.append(url)
@@ -4784,7 +4839,7 @@ class MediaPlayer(QWidget):
         mData.setUrls(urlData)
         drag.setMimeData(mData)
 
-        drag.exec_(Qt.CopyAction | Qt.MoveAction)
+        drag.exec_(supportedActions)
 
     @err_catcher(name=__name__)
     def getCurRenders(self) -> List[Dict[str, Any]]:
@@ -4928,12 +4983,36 @@ class MediaPlayer(QWidget):
             self.core.ffmpegError("Image conversion", msg, result)
 
     @err_catcher(name=__name__)
-    def compGetImportSource(self) -> str:
-        """Get import source path for compositor integration.
+    def compGetImportSource(self) -> List[List[Optional[Union[str, int]]]]:
+        """Get import sources for compositor integration.
+
+        Multi-selections use resolved render contexts (latest versions for
+        identifiers, preferring beauty AOVs) and each sequence's own frame range.
+        Single selections retain the preview source and frame range.
         
         Returns:
-            Source folder path
+            Lists containing a source path, first frame, and last frame.
         """
+        if not self.seq:
+            sourceData = []
+            for context in self.getCurRenders():
+                files = self.getMediaFilesFromContext(context)
+                if not files:
+                    logger.warning("No media available to import: %s", context.get("path"))
+                    continue
+
+                sources = self.core.media.detectSequences(files)
+                for source, sequenceFiles in sources.items():
+                    firstFrame = lastFrame = None
+                    if ("#" * self.core.framePadding) in source:
+                        firstFrame, lastFrame = self.core.media.getFrameRangeFromSequence(sequenceFiles)
+                        if firstFrame == "?" or lastFrame == "?":
+                            firstFrame = lastFrame = None
+
+                    sourceData.append([source.replace("\\", "/"), firstFrame, lastFrame])
+
+            return sourceData
+
         sourceFolder = os.path.dirname(self.seq[0]).replace("\\", "/")
         sources = self.core.media.getImgSources(sourceFolder)
         sourceData = []

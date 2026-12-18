@@ -46,12 +46,15 @@ import re
 import subprocess
 import shlex
 import logging
+import uuid
 import tempfile
 import glob
 import importlib
 import atexit
 import code
 import io
+import threading
+from collections import deque
 from datetime import datetime
 from multiprocessing.connection import Listener, Client
 from typing import Any, Optional, Union, List, Dict, Tuple
@@ -228,7 +231,7 @@ class PrismCore:
 
         try:
             # set some general variables
-            self.version = "v2.1.4.3"
+            self.version = "v2.1.5"
             self.requiredLibraries = "v2.0.0"
             self.core = self
             self.preferredExtension = os.getenv("PRISM_CONFIG_EXTENSION", ".json")
@@ -324,6 +327,7 @@ class PrismCore:
                 debug = self.getConfig("globals", "debug_mode") or False
             else:
                 debug = debug.lower() in ["true", "1"]
+
             self.setDebugMode(debug)
             logger.debug("Initializing Prism %s - args: %s  - python: %s" % (self.version, self.prismArgs, sys.version.split(" (")[0]))
 
@@ -945,7 +949,12 @@ class PrismCore:
 
     @err_catcher(name=__name__)
     def updateLogging(self, level: Optional[str] = None) -> None:
-        """Update logging level for Prism.
+        """Update logging level and optional file output for Prism.
+
+        PRISM_LOG_FILE enables UTF-8 file logging in append mode, in addition
+        to existing handlers. A random UUID is appended before the extension
+        and reused for this Prism instance. The parent directory must exist.
+        If unset or empty, existing logging behavior is unchanged.
         
         Args:
             level (str, optional): Logging level (DEBUG, INFO, WARNING, ERROR).
@@ -955,6 +964,32 @@ class PrismCore:
             level = "DEBUG" if self.debugMode else "WARNING"
 
         logging.root.setLevel(level)
+
+        logPath = os.getenv("PRISM_LOG_FILE")
+        logPath = os.path.abspath(logPath) if logPath else None
+        if logPath:
+            if not getattr(self, "_logFileId", None):
+                self._logFileId = uuid.uuid4().hex
+
+            base, extension = os.path.splitext(logPath)
+            logPath = "%s_%s%s" % (base, self._logFileId, extension)
+
+        handler = getattr(self, "_logFileHandler", None)
+        if handler and handler.baseFilename == logPath:
+            return
+
+        newHandler = None
+        if logPath:
+            newHandler = logging.FileHandler(logPath, encoding="utf-8")
+            newHandler.setFormatter(logging.Formatter(logging.BASIC_FORMAT))
+
+        if handler:
+            logging.root.removeHandler(handler)
+            handler.close()
+
+        self._logFileHandler = newHandler
+        if newHandler:
+            logging.root.addHandler(newHandler)
 
     @err_catcher(name=__name__)
     def compareVersions(self, version1: str, version2: str) -> str:
@@ -1425,7 +1460,7 @@ License: GNU LGPL-3.0-or-later<br>
 
     @err_catcher(name=__name__)
     def sendFeedbackDlg(self, state: Optional[Any] = None, startText: Optional[str] = None, parent: Optional[Any] = None) -> Any:
-        """Display dialog for sending feedback.
+        """Display a non-modal dialog for sending feedback.
         
         Args:
             state (Any, optional): Initial state. Defaults to None.
@@ -1433,11 +1468,11 @@ License: GNU LGPL-3.0-or-later<br>
             parent (Any, optional): Parent widget. Defaults to None.
             
         Returns:
-            Any: Dialog result.
+            Any: Feedback dialog.
         """
         fbDlg = PrismWidgets.EnterText()
-        fbDlg.setModal(True)
         self.parentWindow(fbDlg, parent=parent)
+        fbDlg.setModal(False)
         fbDlg.setWindowTitle("Send Message")
         fbDlg.l_info.setText("Message:\n")
         fbDlg.te_text.setMinimumHeight(200 * self.uiScaleFactor)
@@ -1471,21 +1506,26 @@ License: GNU LGPL-3.0-or-later<br>
         fbDlg.resize(900 * self.core.uiScaleFactor, 500 * self.core.uiScaleFactor)
         fbDlg.origSize = fbDlg.size()
 
-        result = fbDlg.exec_()
+        fbDlg.accepted.connect(lambda: self.sendFeedbackFromDialog(fbDlg))
+        self.dlg_feedback = fbDlg
+        fbDlg.show()
+        return fbDlg
 
-        if result == 1:
-            pm = getattr(fbDlg, "screenGrab", None)
-            if pm:
-                attachment = tempfile.NamedTemporaryFile(suffix=".jpg").name
-                self.media.savePixmap(pm, attachment)
-            else:
-                attachment = None
+    @err_catcher(name=__name__)
+    def sendFeedbackFromDialog(self, dlg: Any) -> None:
+        """Send accepted feedback with its optional screenshot attachment."""
+        pm = getattr(dlg, "screenGrab", None)
+        if pm:
+            attachment = tempfile.NamedTemporaryFile(suffix=".jpg").name
+            self.media.savePixmap(pm, attachment)
+        else:
+            attachment = None
 
-            self.sendFeedback(
-                fbDlg.te_text.toPlainText(),
-                subject="Prism feedback",
-                attachment=attachment,
-            )
+        self.sendFeedback(
+            dlg.te_text.toPlainText(),
+            subject="Prism feedback",
+            attachment=attachment,
+        )
 
     @err_catcher(name=__name__)
     def sendFeedback(self, msg: str, subject: str = "Prism feedback", attachment: Optional[str] = None) -> None:
@@ -1509,8 +1549,10 @@ License: GNU LGPL-3.0-or-later<br>
         dlg.setWindowOpacity(0)
         from PrismUtils import ScreenShot
 
-        previewImg = ScreenShot.grabScreenArea(self)
-        dlg.setWindowOpacity(1)
+        try:
+            previewImg = ScreenShot.grabScreenArea(self, parent=dlg)
+        finally:
+            dlg.setWindowOpacity(1)
 
         if previewImg:
             size = size or dlg.size()
@@ -1539,7 +1581,12 @@ License: GNU LGPL-3.0-or-later<br>
         dlg.resize(dlg.origSize)
 
     def openWebsite(self, location: str) -> None:
-        """Open a Prism-related website in the default browser.
+        """Open a Prism-related website in the configured or default browser.
+
+        PRISM_WEBBROWSER_OVERRIDE accepts an executable path (optionally quoted),
+        an executable name on PATH, a registered browser name, or a webbrowser
+        command template containing %s. Failed overrides fall back to the
+        default browser and are logged.
         
         Args:
             location (str): Location identifier (home, tutorials, documentation,
@@ -1558,9 +1605,37 @@ License: GNU LGPL-3.0-or-later<br>
         else:
             url = location
 
+        browserOverride = os.getenv("PRISM_WEBBROWSER_OVERRIDE")
+
         import webbrowser
 
-        webbrowser.open(url)
+        if browserOverride:
+            try:
+                executable = shutil.which(
+                    os.path.expanduser(os.path.expandvars(browserOverride.strip().strip('"')))
+                )
+                if executable:
+                    subprocess.Popen([executable, url])
+                    return
+
+                if webbrowser.get(browserOverride).open(url):
+                    return
+
+                logger.warning(
+                    "Browser override %r failed to open %s. Falling back to the default browser.",
+                    browserOverride, url,
+                )
+            except (webbrowser.Error, OSError, ValueError) as exc:
+                logger.warning(
+                    "Browser override %r failed: %s. Falling back to the default browser.",
+                    browserOverride, exc,
+                )
+
+        try:
+            if not webbrowser.open(url):
+                logger.error("The default browser failed to open %s.", url)
+        except (webbrowser.Error, OSError, ValueError) as exc:
+            logger.error("The default browser failed to open %s: %s", url, exc)
 
     @err_catcher(name=__name__)
     def getCheckStateValue(self, checkState: Any) -> int:
@@ -1643,7 +1718,7 @@ License: GNU LGPL-3.0-or-later<br>
         Returns:
             bool: True if State Manager is enabled.
         """
-        return True  # self.appPlugin.appType == "3d"
+        return getattr(self.appPlugin, "hasStateManager", True)
 
     @err_catcher(name=__name__)
     def stateManager(
@@ -4380,13 +4455,37 @@ License: GNU LGPL-3.0-or-later<br>
         return appPath
 
     @err_catcher(name=__name__)
-    def openFile(self, filepath: str) -> None:
+    def getAppsForScenefile(self, filepath: str) -> List[Dict[str, Any]]:
+        """Get applications that can open a given scenefile.
+
+        Args:
+            filepath (str): Scenefile path.
+
+        Returns:
+            list: Application dictionaries with name, path (executable or argument
+                list), optional icon path, and optional pluginName for environment settings.
+                Set shell=True when the first path argument is a shell command.
+        """
+        apps = []
+        result = self.core.callback(name="getAppsForScenefile", args=[filepath])
+        if result:
+            for resultApps in result:
+                if resultApps:
+                    apps.extend(resultApps)
+
+        return apps
+
+    @err_catcher(name=__name__)
+    def openFile(self, filepath: str, app: Optional[Dict[str, Any]] = None) -> Any:
         """Open file with appropriate application.
         
         Uses DCC plugins for scene files, default system apps for others.
+        Set PRISM_CAPTURE_SUBPROCESS_OUTPUT=1 to retain the latest 2000 lines
+        of stdout/stderr and forward them to this process using reader threads.
         
         Args:
             filepath (str): File path to open.
+            app: Optional application dictionary from getAppsForScenefile.
         """
         filepath = filepath.replace("\\", "/")
         logger.debug("Opening file " + filepath)
@@ -4395,11 +4494,15 @@ License: GNU LGPL-3.0-or-later<br>
         appPath = ""
         proc = None
 
-        if ext in self.appPlugin.sceneFormats:
+        if app is None and ext in self.appPlugin.sceneFormats:
             return self.appPlugin.openScene(self, filepath)
 
         appPluginName = None
-        for plugin in self.core.unloadedAppPlugins.values():
+        if app is not None:
+            appPath = app["path"]
+            appPluginName = app.get("pluginName")
+
+        for plugin in self.core.unloadedAppPlugins.values() if app is None else []:
             if ext in plugin.sceneFormats:
                 exoverride = self.getExecutableOverride(plugin.pluginName)
                 if exoverride:
@@ -4410,8 +4513,19 @@ License: GNU LGPL-3.0-or-later<br>
                 )(self, appPath, filepath)
                 appPluginName = plugin.pluginName
 
-        if not appPath and not proc:
+        if app is None and not appPath and not proc:
             appPath = self.getDefaultAppByExtension(ext)
+
+        captureOutput = os.getenv("PRISM_CAPTURE_SUBPROCESS_OUTPUT", "0") == "1"
+        outputArgs = {}
+        if captureOutput:
+            outputArgs = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "universal_newlines": True,
+                "errors": "replace",
+                "bufsize": 1,
+            }
 
         if appPath and not proc:
             args = []
@@ -4439,8 +4553,26 @@ License: GNU LGPL-3.0-or-later<br>
 
             logger.debug("launching app: args: %s - env: %s" % (args, dccEnv))
             try:
-                proc = subprocess.Popen(args, env=dccEnv)
-            except:
+                if app is not None and app.get("shell", False):
+                    if platform.system() == "Windows":
+                        command = '%s %s "%s"' % (
+                            args[0], subprocess.list2cmdline(args[1:-1]), args[-1]
+                        )
+                    else:
+                        command = args[0] + " " + " ".join(shlex.quote(arg) for arg in args[1:])
+
+                    logger.debug("launching shell command: %s" % command)
+                    proc = subprocess.Popen(command, env=dccEnv, shell=True, **outputArgs)
+                else:
+                    proc = subprocess.Popen(args, env=dccEnv, **outputArgs)
+            except OSError as exc:
+                if app is not None:
+                    self.core.popup(
+                        "Could not start %s:\n\n%s\n\nUsed arguments: %s"
+                        % (app["name"], exc, args)
+                    )
+                    return
+
                 mods = QApplication.keyboardModifiers()
                 if mods == Qt.ControlModifier:
                     if os.path.isfile(args[0]):
@@ -4450,17 +4582,17 @@ License: GNU LGPL-3.0-or-later<br>
                     self.core.popup(msg)
                     startFailed = True
                 else:
-                    proc = subprocess.Popen(" ".join(args), env=dccEnv, shell=True)
+                    proc = subprocess.Popen(" ".join(args), env=dccEnv, shell=True, **outputArgs)
 
         if not proc and not startFailed:
             try:
                 if platform.system() == "Windows":
                     cmd = self.core.fixPath(filepath)
-                    proc = subprocess.Popen(cmd, shell=True)
+                    proc = subprocess.Popen(cmd, shell=True, **outputArgs)
                 elif platform.system() == "Linux":
-                    proc = subprocess.Popen(["xdg-open", filepath])
+                    proc = subprocess.Popen(["xdg-open", filepath], **outputArgs)
                 elif platform.system() == "Darwin":
-                    proc = subprocess.Popen(["open", filepath])
+                    proc = subprocess.Popen(["open", filepath], **outputArgs)
             except:
                 ext = os.path.splitext(filepath)[1]
                 warnStr = (
@@ -4470,7 +4602,51 @@ License: GNU LGPL-3.0-or-later<br>
                 self.core.popup(warnStr)
 
         if proc:
+            if captureOutput and (
+                getattr(proc, "stdout", None) is not None
+                or getattr(proc, "stderr", None) is not None
+            ):
+                self.captureProcessOutput(proc)
             return proc
+
+    def captureProcessOutput(self, process: subprocess.Popen) -> None:
+        """Drain both pipes without blocking Qt, keeping 2000 combined lines."""
+        process.prismOutput = deque(maxlen=2000)
+        process.prismOutputLock = threading.Lock()
+        process.prismOutputThreads = []
+
+        def readOutput(pipe: Any, stream: Any, name: str) -> None:
+            try:
+                for line in pipe:
+                    if isinstance(line, bytes):
+                        line = line.decode(errors="replace")
+                    with process.prismOutputLock:
+                        process.prismOutput.append("[%s] %s" % (name, line))
+                    if stream is not None:
+                        try:
+                            stream.write(line)
+                            stream.flush()
+                        except (OSError, ValueError, UnicodeError):
+                            logger.exception("Could not forward subprocess %s", name)
+                            stream = None
+            except (OSError, ValueError):
+                logger.exception("Could not read subprocess %s", name)
+            finally:
+                pipe.close()
+
+        for name, stream in [("stdout", sys.stdout), ("stderr", sys.stderr)]:
+            pipe = getattr(process, name)
+            if pipe is not None:
+                thread = threading.Thread(
+                    target=readOutput, args=(pipe, stream, name), daemon=True
+                )
+                process.prismOutputThreads.append(thread)
+                thread.start()
+
+    def getProcessOutput(self, process: subprocess.Popen) -> str:
+        """Return a thread-safe snapshot of captured subprocess output."""
+        with process.prismOutputLock:
+            return "".join(process.prismOutput)
 
     @err_catcher(name=__name__)
     def createShortcutDeprecated(
@@ -6822,8 +6998,8 @@ class TimeMeasure(object):
 class PythonConsole(QDialog):
     """Interactive Python console dialog.
     
-    Provides a GUI interface for executing Python commands with syntax highlighting
-    and command history.
+    Provides multiline editing, output capture, and command history.
+    Enter runs the input; Shift+Enter inserts an indented line.
     """
     
     def __init__(self, core: Any, local_ns: Optional[Dict[str, Any]], parent: Optional[Any] = None) -> None:
@@ -6843,18 +7019,23 @@ class PythonConsole(QDialog):
         self.output = QPlainTextEdit(self)
         self.output.setReadOnly(True)
         self.output.setStyleSheet("background: #111; color: rgb(255, 255, 255); font-family: monospace;")
-        layout.addWidget(self.output)
+        layout.addWidget(self.output, 1)
 
-        self.input = QLineEdit(self)
-        self.input.returnPressed.connect(self.execute_input)
+        self.input = QPlainTextEdit(self)
+        self.input.setMaximumHeight(120)
+        self.input.setPlaceholderText("Enter: run | Shift+Enter: new line | Tab: indent")
+        self.input.setToolTip(
+            "Enter: run code\nShift+Enter: new indented line\n"
+            "Tab: indent\nUp/Down on the first/last line: command history"
+        )
         self.input.installEventFilter(self)
         layout.addWidget(self.input)
 
         self.console = code.InteractiveConsole(locals=local_ns or {})
-        self.command_buffer = []
         self.history = []
         self.history_index = -1
         self.write("Welcome to the Prism Python Console.\nAccess the PrismCore instance using the \"pcore\" variable.")
+        self.input.setFocus()
 
     def sizeHint(self) -> QSize:
         """Return preferred size for console window.
@@ -6862,7 +7043,7 @@ class PythonConsole(QDialog):
         Returns:
             QSize: Preferred size of 600x300 pixels.
         """
-        return QSize(600, 300)
+        return QSize(800, 500)
 
     def write(self, text: str) -> None:
         """Write text to console output.
@@ -6873,18 +7054,20 @@ class PythonConsole(QDialog):
         self.output.appendPlainText(text)
 
     def execute_input(self) -> None:
-        """Execute command from input field.
+        """Execute the entire input, retaining incomplete snippets for editing.
         
         Captures stdout/stderr, executes command in interactive console,
         and displays output.
         """
-        command = self.input.text()
-        self.output.appendPlainText(f">>> {command}")
-        self.command_buffer.append(command)
-        self.history.append(command)
-        self.history_index = len(self.history)
+        command = self.input.toPlainText()
+        if not command.strip():
+            return
 
-        self.input.clear()
+        lines = command.split("\n")
+        self.output.appendPlainText(
+            "\n".join((">>> " if index == 0 else "... ") + line
+                      for index, line in enumerate(lines))
+        )
 
         # Redirect stdout/stderr
         stdout_backup = sys.stdout
@@ -6893,7 +7076,8 @@ class PythonConsole(QDialog):
         sys.stderr = io.StringIO()
 
         try:
-            more = self.console.push(command)
+            symbol = "exec" if "\n" in command else "single"
+            more = self.console.runsource(command, symbol=symbol)
             stdout_output = sys.stdout.getvalue()
             stderr_output = sys.stderr.getvalue()
 
@@ -6903,7 +7087,13 @@ class PythonConsole(QDialog):
                 self.output.appendPlainText(stderr_output.rstrip())
 
             if more:
-                self.output.appendPlainText("...")  # Multiline placeholder
+                self.output.appendPlainText(
+                    "Incomplete code. Use Shift+Enter to continue editing, then Enter to run."
+                )
+            else:
+                self.history.append(command)
+                self.history_index = len(self.history)
+                self.input.clear()
         except Exception:
             self.output.appendPlainText(traceback.format_exc())
         finally:
@@ -6915,7 +7105,7 @@ class PythonConsole(QDialog):
         )
 
     def eventFilter(self, obj: Any, event: Any) -> bool:
-        """Filter keyboard events for command history navigation.
+        """Handle execution, indentation, and history at input boundaries.
         
         Args:
             obj (Any): Object that generated the event.
@@ -6925,15 +7115,40 @@ class PythonConsole(QDialog):
             bool: True if event was handled.
         """
         if obj is self.input and event.type() == QEvent.KeyPress:
-            if event.key() == Qt.Key_Up:
+            cursor = self.input.textCursor()
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                if event.modifiers() & Qt.ShiftModifier:
+                    cursor.removeSelectedText()
+                    line = cursor.block().text()[:cursor.positionInBlock()]
+                    indent = re.match(r"[ \t]*", line).group()
+                    if line.rstrip().endswith(":"):
+                        indent += "    "
+                    cursor.insertText("\n" + indent)
+                    self.input.setTextCursor(cursor)
+                else:
+                    self.execute_input()
+                return True
+            elif event.key() == Qt.Key_Tab and event.modifiers() == Qt.NoModifier:
+                cursor.insertText("    ")
+                self.input.setTextCursor(cursor)
+                return True
+            elif (event.key() == Qt.Key_Up
+                  and event.modifiers() == Qt.NoModifier
+                  and not cursor.hasSelection()
+                  and cursor.blockNumber() == 0):
                 if self.history and self.history_index > 0:
                     self.history_index -= 1
-                    self.input.setText(self.history[self.history_index])
+                    self.input.setPlainText(self.history[self.history_index])
+                    self.input.moveCursor(QTextCursor.End)
                 return True
-            elif event.key() == Qt.Key_Down:
+            elif (event.key() == Qt.Key_Down
+                  and event.modifiers() == Qt.NoModifier
+                  and not cursor.hasSelection()
+                  and cursor.blockNumber() == self.input.blockCount() - 1):
                 if self.history and self.history_index < len(self.history) - 1:
                     self.history_index += 1
-                    self.input.setText(self.history[self.history_index])
+                    self.input.setPlainText(self.history[self.history_index])
+                    self.input.moveCursor(QTextCursor.End)
                 else:
                     self.history_index = len(self.history)
                     self.input.clear()
@@ -7313,6 +7528,7 @@ def create(app: str = "Standalone", prismArgs: Optional[List[str]] = None) -> 'P
     prismArgs = prismArgs or []
     global qapp  # required for PyQt
     qapp = QApplication.instance()
+    ownsApplication = qapp is None
     if not qapp:
         QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
         qapp = QApplication(sys.argv)
@@ -7323,9 +7539,11 @@ def create(app: str = "Standalone", prismArgs: Optional[List[str]] = None) -> 'P
         "p_tray.png",
     )
     appIcon = QIcon(iconPath)
-    qapp.setWindowIcon(appIcon)
-    qapp.setApplicationName("PrismPipeline")
-    qapp.setDesktopFileName("PrismPipeline")
+    if ownsApplication or app == "Standalone":
+        qapp.setWindowIcon(appIcon)
+        qapp.setApplicationName("PrismPipeline")
+        qapp.setDesktopFileName("PrismPipeline")
+
     if (app == "Standalone" or "splash" in prismArgs) and "noSplash" not in prismArgs and "noUI" not in prismArgs:
         splash = SplashScreen()
         splash.show()

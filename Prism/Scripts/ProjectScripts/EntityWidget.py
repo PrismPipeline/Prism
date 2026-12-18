@@ -267,14 +267,21 @@ class EntityWidget(QWidget):
         self.sw_tabs.setCurrentIndex(state)
         state = self.b_search.isChecked()
         widget = self.sw_tabs.currentWidget()
-        if widget.e_search.isVisible() != state:
-            widget.searchClicked(state)
-
         if self.prevTab:
+            text = self.prevTab.e_search.text()
+            if widget.e_search.text() != text:
+                blocked = widget.e_search.blockSignals(True)
+                widget.e_search.setText(text)
+                widget.e_search.blockSignals(blocked)
+                widget.dirty = True
+
             location = self.prevTab.getCurrentLocation()
             idx = self.getCurrentPage().cb_location.findText(location)
-            if idx != -1:
+            if idx != -1 and idx != widget.cb_location.currentIndex():
                 self.getCurrentPage().cb_location.setCurrentIndex(idx)
+                widget.dirty = True
+
+        widget.setSearchVisible(state)
 
         if widget.dirty:
             widget.refreshEntities(restoreSelection=True)
@@ -359,24 +366,75 @@ class EntityWidget(QWidget):
 
     @err_catcher(name=__name__)
     def syncFromWidget(self, widget: Any, navData: Optional[Any] = None) -> None:
-        """Synchronize state from another EntityWidget.
+        """Synchronize state from another EntityWidget, reusing unchanged trees.
         
         Args:
             widget: Source EntityWidget to sync from
             navData: Optional navigation data to use instead of getting from widget
         """
-        data = navData or widget.getCurrentData()
-        if data:
-            if not self.navigate(data, deferSelection=True):
-                self.getCurrentPage().pendingRestoreData = data
-        else:
-            self.tb_entities.setCurrentIndex(widget.tb_entities.currentIndex())
+        if widget is self:
+            return
 
+        def comparableState(state: Dict[str, Any]) -> Dict[str, Any]:
+            result = dict(state)
+            selection = state["selection"]
+            if not isinstance(selection, list):
+                selection = [selection] if selection else []
+
+            # Location-specific paths and loading metadata are not entity identity.
+            keys = ("type", "asset_path", "episode", "sequence", "shot", "hierarchy")
+            result["selection"] = [
+                tuple(entity.get(key) for key in keys) for entity in selection
+            ]
+            return result
+
+        searchVisible = widget.b_search.isChecked()
+        text = widget.getCurrentPage().e_search.text()
+        blocked = self.b_search.blockSignals(True)
         self.b_search.setChecked(widget.b_search.isChecked())
-        location = widget.getCurrentPage().getCurrentLocation()
-        idx = self.getCurrentPage().cb_location.findText(location)
-        if idx != -1:
-            self.getCurrentPage().cb_location.setCurrentIndex(idx)
+        self.b_search.blockSignals(blocked)
+        for page in self.pages:
+            source = widget.getPage(page.objectName())
+            if not source:
+                continue
+
+            state = source.pendingViewState or source.getViewState()
+            currentState = page.pendingViewState or page.getViewState()
+            currentFilter = "" if page.e_search.isHidden() else page.e_search.text()
+            filtersChanged = currentFilter != (text if searchVisible else "")
+            viewChanged = comparableState(state) != comparableState(currentState)
+            blocked = page.e_search.blockSignals(True)
+            page.e_search.setText(text)
+            page.e_search.blockSignals(blocked)
+            page.setSearchVisible(searchVisible)
+            if not searchVisible and self.mode != "media":
+                filtersChanged = filtersChanged or page.cb_location.currentIndex() != 0
+                page.cb_location.setCurrentIndex(0)
+            page.dirty = page.dirty or filtersChanged or viewChanged
+            if page.dirty:
+                page.pendingViewState = dict(state)
+
+        pageName = widget.getCurrentPageName()
+        data = navData or widget.getCurrentData()
+        entity = data[0] if isinstance(data, list) and data else data
+        if entity and entity.get("type") in ["asset", "assetFolder"]:
+            pageName = "Assets"
+        elif entity and entity.get("type") in ["shot", "sequence"]:
+            pageName = "Shots"
+
+        page = self.getPage(pageName)
+        self.sw_tabs.setCurrentWidget(page)
+        blocked = self.tb_entities.blockSignals(True)
+        self.tb_entities.setCurrentIndex(self.sw_tabs.currentIndex())
+        self.tb_entities.blockSignals(blocked)
+        self.prevTab = page
+        if data and page.pendingViewState and not page.pendingViewState["selection"]:
+            page.pendingViewState["selection"] = data
+
+        # Render and export locations differ; keep each browser's storage filter.
+        if page.dirty:
+            page.refreshEntities(restoreSelection=True, defaultSelection=False)
+        self.tabChanged.emit()
 
     @err_catcher(name=__name__)
     def getCurrentLocation(self) -> str:
@@ -442,10 +500,15 @@ class EntityPage(QWidget):
         self.dirty = True
         self.useCounter = False
         self.entityRefreshId = 0
+        self.entityDataRevision = object()
         self.entityLoadingCount = 0
         self.entityWorkers = []
         self.entityWorkerCallbacks = {}
         self.pendingRestoreData = None
+        self.pendingViewState = None
+        self.pendingScrollPosition = None
+        self.pendingExpandedItems = None
+        self.searchActive = False
         self.assetHierarchyLoading = False
         self.shotHierarchyLoading = False
         self.setObjectName(self.pageName)
@@ -469,10 +532,25 @@ class EntityPage(QWidget):
             restoreSelection: Restore previous selection after refresh. Defaults to False.
             defaultSelection: Select first item by default. Defaults to True.
         """
-        if not self.entityLoadingCount:
-            self.expandedItems = self.getExpandedItems()
+        state = self.pendingViewState
+        if state:
+            self.entityDataRevision = state["revision"]
+            self.expandedItems = list(state["expanded"])
+            self.pendingExpandedItems = list(state["expanded"])
+            self.pendingScrollPosition = state["scroll"]
+            prevData = state["selection"]
+            self.pendingViewState = None
+        else:
+            self.entityDataRevision = object()
+            if not self.entityLoadingCount and not self.searchActive:
+                self.expandedItems = self.getExpandedItems()
 
-        prevData = self.getCurrentData()
+            prevData = self.pendingRestoreData or self.getCurrentData()
+
+        self.searchActive = bool(self.e_search.isVisible() and self.e_search.text())
+        if restoreSelection and prevData:
+            self.pendingRestoreData = prevData
+
         self.itemWidgets = []
 
         if self.entityType == "asset":
@@ -481,6 +559,23 @@ class EntityPage(QWidget):
             self.refreshShots(defaultSelection=defaultSelection, restoreData=prevData if restoreSelection else None)
 
         self.dirty = False
+
+    @err_catcher(name=__name__)
+    def getViewState(self) -> Dict[str, Any]:
+        """Capture entity navigation before another browser tab is entered."""
+        expanded = self.expandedItems
+        if not self.entityLoadingCount and not self.searchActive:
+            expanded = self.getExpandedItems()
+
+        return {
+            "revision": self.entityDataRevision,
+            "expanded": list(expanded),
+            "selection": self.pendingRestoreData or self.getCurrentData(returnOne=False),
+            "scroll": self.pendingScrollPosition or (
+                self.tw_tree.horizontalScrollBar().value(),
+                self.tw_tree.verticalScrollBar().value(),
+            ),
+        }
 
     @err_catcher(name=__name__)
     def setupUi(self) -> None:
@@ -694,6 +789,27 @@ class EntityPage(QWidget):
         if self.entityLoadingCount == 0:
             self.w_entitiesLoading.hide()
             self.entitiesLoadingGif.stop()
+            if self.pendingScrollPosition is not None:
+                # Selection restoration may have opened a previously folded parent.
+                if self.pendingExpandedItems is not None and not self.searchActive:
+                    self.expandedItems = self.pendingExpandedItems
+                    blocked = self.tw_tree.blockSignals(True)
+                    iterator = QTreeWidgetItemIterator(self.tw_tree)
+                    while iterator.value():
+                        item = iterator.value()
+                        data = item.data(0, Qt.UserRole)
+                        if isinstance(data, dict):
+                            name = data["paths"][0] if self.entityType == "asset" else self.core.entities.getShotName(data)
+                            item.setExpanded(name in self.expandedItems)
+                        iterator += 1
+                    self.tw_tree.blockSignals(blocked)
+
+                self.tw_tree.doItemsLayout()
+                horizontal, vertical = self.pendingScrollPosition
+                self.tw_tree.horizontalScrollBar().setValue(horizontal)
+                self.tw_tree.verticalScrollBar().setValue(vertical)
+                self.pendingScrollPosition = None
+                self.pendingExpandedItems = None
 
     @err_catcher(name=__name__)
     def runEntityWorker(self, function: Any, callback: Any, clearTree: bool = False) -> None:
@@ -939,7 +1055,7 @@ class EntityPage(QWidget):
         data = item.data(0, Qt.UserRole)
         path = data["paths"][0]
         itemType = data["type"]
-        expand = path in self.expandedItems
+        expand = path in self.expandedItems or self.searchActive
         showIcon = True
         if itemType == "asset":
             usePreview = self.core.getConfig("browser", "showEntityPreviews", config="user", dft=True)
@@ -1038,7 +1154,7 @@ class EntityPage(QWidget):
             name = self.core.entities.getShotName(item.data(0, Qt.UserRole))
 
         self.dclick = False
-        if name in self.expandedItems:
+        if name in self.expandedItems and not self.searchActive:
             self.expandedItems.remove(name)
 
         mods = QApplication.keyboardModifiers()
@@ -1165,7 +1281,7 @@ class EntityPage(QWidget):
         epItem.setData(0, Qt.UserRole, data)
         epItem.setIcon(0, self.episodeIcon)
         parent.addChild(epItem)
-        if self.core.entities.getShotName(data) in self.expandedItems:
+        if self.core.entities.getShotName(data) in self.expandedItems or self.searchActive:
             epItem.setExpanded(True)
             if epItem.data(0, Qt.UserRole).get("loaded") is False:
                 self.refreshShotItemChildren(epItem)
@@ -1206,11 +1322,11 @@ class EntityPage(QWidget):
         seqItem.setIcon(0, icon)
         parent.addChild(seqItem)
         if data.get("children"):
-            if self.core.entities.getShotName(data) in self.expandedItems:
+            if self.core.entities.getShotName(data) in self.expandedItems or self.searchActive:
                 seqItem.setExpanded(True)
 
         else:
-            if self.core.entities.getShotName(data) in self.expandedItems:
+            if self.core.entities.getShotName(data) in self.expandedItems or self.searchActive:
                 seqItem.setExpanded(True)
                 self.refreshShotItemChildren(seqItem)
             else:
@@ -1496,7 +1612,7 @@ class EntityPage(QWidget):
         """Handle search button toggle.
         
         Shows or hides the search input and location filter. Clears search
-        when hiding.
+        when hiding, preserving the Media location selection.
         
         Args:
             state: True to show search controls, False to hide them
@@ -1510,7 +1626,8 @@ class EntityPage(QWidget):
             self.e_search.setFocus()
         else:
             self.e_search.setText("")
-            self.cb_location.setCurrentIndex(0)
+            if self.entityWidget.mode != "media":
+                self.cb_location.setCurrentIndex(0)
             self.e_search.textChanged.emit("")
 
     @err_catcher(name=__name__)
@@ -2215,13 +2332,6 @@ class EntityPage(QWidget):
                                 hItem.setExpanded(True)
                                 if not wasExpanded:
                                     self.itemExpanded(hItem)
-                                if (
-                                    hItem.data(0, Qt.UserRole)["asset_path"]
-                                    not in self.expandedItems
-                                ):
-                                    self.expandedItems.append(
-                                        hItem.data(0, Qt.UserRole)["asset_path"]
-                                    )
                             break
                     else:
                         complete = False
@@ -2301,11 +2411,6 @@ class EntityPage(QWidget):
                             if len(seqParts) > (sidx + 1):
                                 hItem.setExpanded(True)
                                 self.itemExpanded(hItem)
-                                expandedName = self.core.entities.getShotName(
-                                    hItem.data(0, Qt.UserRole)
-                                )
-                                if expandedName not in self.expandedItems:
-                                    self.expandedItems.append(expandedName)
 
                             if not self.core.isObjectValid(hItem):
                                 hItem = False

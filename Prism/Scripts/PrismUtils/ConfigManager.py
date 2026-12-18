@@ -155,8 +155,6 @@ class ConfigManager:
         else:
             logger.warning("%s", msg)
 
-        self.core.popup(msg)
-
     @err_catcher(name=__name__)
     def _isPersistentCachePathSupported(self, path: Optional[str]) -> bool:
         if not path:
@@ -1491,7 +1489,8 @@ class ConfigManager:
         """Write JSON configuration data.
         
         Writes configuration data to a JSON file or stream with automatic
-        directory creation, formatting, and error handling. Can suppress
+        directory creation, formatting, and Retry/Cancel handling for directory
+        creation and file-writing errors. Can suppress
         error popups in quiet mode.
         
         Args:
@@ -1508,24 +1507,20 @@ class ConfigManager:
         import json
 
         if path:
-            if not os.path.exists(os.path.dirname(path)):
-                try:
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                except:
-                    if not os.path.exists(os.path.dirname(path)):
-                        if quiet:
-                            return
-                        else:
-                            raise
-
             while True:
                 try:
+                    if not os.path.exists(os.path.dirname(path)):
+                        os.makedirs(os.path.dirname(path), exist_ok=True)
+
                     with open(path, "w", encoding="utf-8") as config:
                         json.dump(data, config, indent=indent, default=lambda o: "")
 
                     break
                 except Exception as e:
                     logger.warning("Failed to write config: %s\n%s" % (path, str(e)))
+                    if quiet:
+                        return
+
                     if getattr(e, "errno", None) == 13:
                         msg = "Failed to write to config because of missing permissions:\n\n%s\n\n%s" % (path, e)
                     else:

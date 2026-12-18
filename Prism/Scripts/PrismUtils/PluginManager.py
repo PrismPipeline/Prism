@@ -1660,7 +1660,7 @@ class PLUGINNAME:
 
     @err_catcher(name=__name__)
     def canPluginBeFound(self, pluginPath: str) -> bool:
-        """Check if plugin path is in search paths or config.
+        """Check if a plugin is covered by active default, environment or config paths.
         
         Args:
             pluginPath: Path to check
@@ -1668,18 +1668,16 @@ class PLUGINNAME:
         Returns:
             True if plugin can be found
         """
-        pluginPath = os.path.normpath(pluginPath)
-        userPluginConfig = self.core.getConfig(config="PluginPaths") or {}
-        if "plugins" in userPluginConfig:
-            for path in userPluginConfig["plugins"]:
-                if pluginPath == path["path"] and path.get("enabled", True):
-                    return True
+        pluginPath = os.path.normcase(os.path.normpath(os.path.expandvars(pluginPath)))
+        pluginDirs = self.getPluginDirs()
+        for path in pluginDirs["pluginPaths"]:
+            if pluginPath == os.path.normcase(os.path.normpath(os.path.expandvars(path))):
+                return True
 
-        if "searchPaths" in userPluginConfig:
-            parent = os.path.dirname(pluginPath)
-            for path in userPluginConfig["searchPaths"]:
-                if parent == path["path"] and path.get("enabled", True):
-                    return True
+        parent = os.path.dirname(pluginPath)
+        for path in pluginDirs["searchPaths"]:
+            if parent == os.path.normcase(os.path.normpath(os.path.expandvars(path))):
+                return True
 
         return False
 

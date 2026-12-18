@@ -33,6 +33,7 @@
 
 
 import os
+import sys
 from typing import Any, Dict, List, Optional
 
 import bpy
@@ -225,9 +226,9 @@ class Import_SceneData(QDialog):
         """Get selected scene data from tree.
         
         Returns:
-            Dictionary mapping data types to lists of selected items.
+            Dictionary with collections and objects lists, even for an empty tree.
         """
-        data = {}
+        data = {"collections": [], "objects": []}
         for iIdx in range(self.tw_scenedata.topLevelItemCount()):
             tItem = self.tw_scenedata.topLevelItem(iIdx)
             data[tItem.text(0).lower()] = []
@@ -288,6 +289,11 @@ class Import_SceneData(QDialog):
         Performs append or link operation based on selected mode,
         with optional library override creation.
         """
+        data = self.getSelectedData()
+        if not data["collections"] and not data["objects"]:
+            self.core.popup("Nothing selected to import.")
+            return
+
         link = self.rb_link.isChecked()
         self.state.preDelete(
             baseText="Do you want to delete the currently connected objects?\n\n"
@@ -297,11 +303,6 @@ class Import_SceneData(QDialog):
             self.existingNodes = list(bpy.data.objects) + list(bpy.data.collections)
         else:
             self.existingNodes = list(bpy.context.scene.objects) + list(bpy.data.collections)
-
-        data = self.getSelectedData()
-        if not data["collections"] and not data["objects"]:
-            self.core.popup("Nothing selected to import.")
-            return
 
         ctx = self.plugin.getOverrideContext(self)
         self.hide()

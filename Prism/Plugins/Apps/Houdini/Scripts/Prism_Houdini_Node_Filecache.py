@@ -533,13 +533,19 @@ class Prism_Houdini_Filecache(object):
             topnet = node.node("wedging")
             node.parm("useWedging").set(0)
             node.wedgeInProgress = True
-            nodegraphtopui.dirtyAll(topnet, False)
-            topnet.cookOutputWorkItems(block=True)
-            node.parm("useWedging").set(1)
-            node.wedgeInProgress = False
+            node.nodeExecuted = False
+            try:
+                nodegraphtopui.dirtyAll(topnet, False)
+                topnet.cookOutputWorkItems(block=True)
+            except hou.OperationFailed as e:
+                logger.warning("Filecache wedge cook failed: %s", e)
+                return "Execute failed: " + str(e)
+            finally:
+                node.parm("useWedging").set(1)
+                node.wedgeInProgress = False
+                if enableNext:
+                    node.parm("nextVersionWrite").set(True)
             node.nodeExecuted = True
-            if enableNext:
-                node.parm("nextVersionWrite").set(True)
 
         else:
             if self.executeBackground:
@@ -1010,12 +1016,22 @@ class Prism_Houdini_Filecache(object):
     @err_catcher(name=__name__)
     def setCustomContext(self, kwargs, context):
         """Set custom output context.
+
+        Stop with a warning if the picker outlived its Filecache node.
         
         Args:
             kwargs: Node context.
             context: Custom context dictionary."""
         value = self.core.configs.writeJson(context)
-        if value != kwargs["node"].parm("customContext").eval():
+        try:
+            currentValue = kwargs["node"].parm("customContext").eval()
+        except hou.ObjectWasDeleted:
+            msg = "Cannot set the output context because the Filecache node no longer exists."
+            logger.warning(msg)
+            self.core.popup(msg)
+            return False
+
+        if value != currentValue:
             self.core.appPlugin.setNodeParm(kwargs["node"], "customContext", value, clear=True)
 
         state = self.getStateFromNode(kwargs)
@@ -1328,12 +1344,19 @@ class Farm_Submitter(QDialog):
     def closeEvent(self, event: Any) -> None:
         """Handle dialog close event.
         
+        Return borrowed state settings before the submitter can be destroyed.
+
         Args:
             event: Qt close event.
         """
+        if self.state and self.state.ui.parentWidget() == self:
+            self.state.ui.hide()
+            self.state.ui.setParent(self.core.sm)
+
         curItem = self.core.sm.getCurrentItem(self.core.sm.activeList)
         if curItem and self.state and (id(self.state) == id(curItem)):
             self.core.sm.showState()
+            self.state.ui.show()
 
         if self.showSm:
             self.core.sm.setHidden(False)

@@ -517,7 +517,7 @@ class ProductBrowser(QDialog, ProductBrowser_ui.Ui_dlg_ProductBrowser):
     def productDropEvent(self, e: Any) -> None:
         """Handle drop event for product version ingestion.
         
-        Extracts file paths from drop data and initiates product ingestion.
+        Opens the create version dialog with the dropped source paths.
         
         Args:
             e: Drop event.
@@ -530,8 +530,7 @@ class ProductBrowser(QDialog, ProductBrowser_ui.Ui_dlg_ProductBrowser):
             files = [
                 os.path.normpath(str(url.toLocalFile())) for url in e.mimeData().urls()
             ]
-            entity = self.getCurrentEntity()
-            self.ingestProductVersion(entity, files)
+            self.createVersionDlg(files=files)
         else:
             e.ignore()
 
@@ -1265,10 +1264,14 @@ class ProductBrowser(QDialog, ProductBrowser_ui.Ui_dlg_ProductBrowser):
         self.updateIdentifiers(restoreSelection=True)
 
     @err_catcher(name=__name__)
-    def createVersionDlg(self) -> None:
-        """Open dialog to create a new product version.
+    def createVersionDlg(self, files: Optional[List[str]] = None) -> None:
+        """Open a new product version dialog, optionally prefilled with dropped files.
         """
         context = self.getCurrentProduct()
+        if not context or not context.get("product"):
+            self.core.popup("No valid context is selected")
+            return
+
         version = self.core.products.getNextAvailableVersion(context, context["product"])
         intVersion = self.core.products.getIntVersionFromVersionName(version)
         self.newItem = ProjectWidgets.CreateProductVersionDlg(self, entity=context)
@@ -1278,6 +1281,9 @@ class ProductBrowser(QDialog, ProductBrowser_ui.Ui_dlg_ProductBrowser):
         location = self.core.products.getLocationFromPath(context["path"])
         if location:
             self.newItem.cb_location.setCurrentText(location)
+
+        if files:
+            self.newItem.setFilePaths("\n".join(files))
 
         self.newItem.sp_version.setFocus()
         self.newItem.accepted.connect(self.createVersion)
@@ -1306,6 +1312,7 @@ class ProductBrowser(QDialog, ProductBrowser_ui.Ui_dlg_ProductBrowser):
             product=product["product"],
             version=versionName,
             location=location,
+            rename=self.newItem.chb_rename.isChecked(),
         )
         self.versionToSelect = versionName
         self.updateVersions(restoreSelection=True)
@@ -2089,16 +2096,23 @@ class ProductBrowser(QDialog, ProductBrowser_ui.Ui_dlg_ProductBrowser):
         self.tw_versions.setItem(row, self.versionLabels.index("User"), item)
 
         if self.core.getConfig("globals", "showFileSizes", config="user") and "Size" in self.versionLabels:
+            sizeError = ""
             if "size" in data:
                 size = data["size"]
             elif filepath and os.path.exists(filepath):
-                size = float(os.stat(filepath).st_size / 1024.0 / 1024.0)
+                try:
+                    size = float(os.stat(filepath).st_size / 1024.0 / 1024.0)
+                except OSError as e:
+                    sizeError = "Could not read file size:\n%s\n\n%s" % (filepath, e)
+                    logger.warning(sizeError)
             else:
                 size = 0
 
-            sizeStr = "%.2f mb" % size
+            sizeStr = "Unavailable" if sizeError else "%.2f mb" % size
 
             item = QTableWidgetItem(sizeStr)
+            if sizeError:
+                item.setToolTip(sizeError)
             item.setTextAlignment(Qt.AlignCenter)
             self.tw_versions.setItem(row, self.versionLabels.index("Size"), item)
 
@@ -2396,19 +2410,22 @@ class ProductBrowser(QDialog, ProductBrowser_ui.Ui_dlg_ProductBrowser):
     @err_catcher(name=__name__)
     def navigateToProduct(self, product: str, entity: Optional[Dict[str, Any]] = None) -> bool:
         """Navigate to a specific product.
+
+        Entity and product loading complete the selection asynchronously if needed.
         
         Args:
             product: Product name.
             entity: Optional entity to navigate to first.
             
         Returns:
-            True if product was found and selected.
+            True if selected or product loading was started. False if entity
+            loading is pending or no loaded product matched.
         """
+        if entity:
+            return self.navigateToVersion(None, entity=entity, product=product)
+
         prevProduct = self.getCurrentProduct()
         self.tw_identifier.blockSignals(True)
-        if entity:
-            self.navigateToEntity(entity)
-
         if product == "_ShotCam":
             product = "ShotCam"
 

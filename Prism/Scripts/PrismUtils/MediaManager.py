@@ -675,6 +675,14 @@ class MediaManager(object):
 
         return ffmpegIsInstalled
 
+    def getFFmpegTransferFilter(self, inputTransfer: str, outputTransfer: str) -> str:
+        """Build a floating-point RGB transfer filter for FFmpeg 8 and newer."""
+        return (
+            "zscale=matrixin=gbr:matrix=gbr:rangein=full:range=full:"
+            "primariesin=709:primaries=709:transferin=%s:transfer=%s,"
+            "format=gbrapf32le"
+        ) % (inputTransfer, outputTransfer)
+
     @err_catcher(name=__name__)
     def checkOddResolution(self, path: str, popup: bool = False) -> bool:
         """Check if media resolution has odd dimensions.
@@ -706,12 +714,15 @@ class MediaManager(object):
         
         Converts between image sequences and video formats, or between different
         image/video formats. Automatically handles frame padding and format-specific settings.
+        JPG/video inputs are treated as sRGB when writing scene-linear EXR.
+        EXR-to-EXR conversions retain linear input values.
         
         Args:
             inputpath: Path to input file or sequence pattern.
             startNum: Starting frame number for sequences, None for videos.
             outputpath: Path for output file or sequence pattern.
-            settings: Optional dict of additional FFmpeg arguments.
+            settings: Optional dict of FFmpeg arguments overriding conversion defaults.
+                Video filters are composed with the required color transfer.
             
         Returns:
             Tuple: (stdout, stderr) from FFmpeg process.
@@ -743,7 +754,6 @@ class MediaManager(object):
         if videoInput:
             args = OrderedDict(
                 [
-                    ("-apply_trc", "iec61966_2_1"),
                     ("-i", inputpath),
                     ("-pix_fmt", "yuva420p"),
                     ("-start_number", startNum),
@@ -763,7 +773,6 @@ class MediaManager(object):
                 [
                     ("-start_number", startNum),
                     ("-framerate", fps),
-                    ("-apply_trc", "iec61966_2_1"),
                     ("-i", inputpath),
                     ("-pix_fmt", "yuva420p"),
                     ("-start_number_out", startNum),
@@ -779,6 +788,19 @@ class MediaManager(object):
                 "media", "jpgCompression", dft=4, config="project"
             )
             args["-qscale:v"] = str(quality)
+
+        inputColorFilter = None
+        outputColorFilter = None
+        if inputExt == ".exr" and outputExt != ".exr":
+            inputColorFilter = self.getFFmpegTransferFilter("linear", "iec61966-2-1")
+
+        if outputExt == ".exr":
+            args["-pix_fmt"] = "gbrapf32le"
+            if inputExt in [".jpg", ".jpeg"] or videoInput:
+                # Decode display RGB before applying the transfer in floating point.
+                outputColorFilter = "format=gbrap," + self.getFFmpegTransferFilter(
+                    "iec61966-2-1", "linear"
+                )
 
         if outputExt == ".mp4":
             quality = self.core.getConfig(
@@ -799,6 +821,11 @@ class MediaManager(object):
 
         if settings:
             args.update(settings)
+
+        if inputColorFilter or outputColorFilter:
+            args["-vf"] = ",".join(
+                str(value) for value in (inputColorFilter, args.get("-vf"), outputColorFilter) if value
+            )
 
         argList = [ffmpegPath]
 
@@ -1152,12 +1179,13 @@ class MediaManager(object):
         args.append("-y")
         args.append("-loglevel")
         args.append("error")
-        args.append("-apply_trc")
-        args.append("iec61966_2_1")
         # args.append("-layer")
         # args.append("ViewLayer.Combined")  # Blender EXR files
         args.append("-i")
         args.append(path)
+        if os.path.splitext(path)[1].lower() == ".exr":
+            args.append("-vf")
+            args.append(self.getFFmpegTransferFilter("linear", "iec61966-2-1"))
         args.append("-pix_fmt")
         args.append("yuvj420p")
         args.append("-update")

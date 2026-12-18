@@ -310,7 +310,10 @@ class Users(object):
         usrVars = self.getUserEnvironment()
         for envVar in usrVars:
             envVars.append(envVar)
-            os.environ[envVar["key"].strip()] = envVar["value"]
+            key = envVar["key"].strip()
+            os.environ[key] = envVar["value"]
+            if key == "PRISM_LOG_FILE":
+                self.core.updateLogging()
 
         self.core.callback(name="updatedEnvironmentVars", args=["refreshUser", envVars])
 

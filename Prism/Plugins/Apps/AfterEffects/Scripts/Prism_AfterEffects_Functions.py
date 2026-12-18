@@ -1111,6 +1111,7 @@ if (app.project && app.project.activeItem && app.project.activeItem instanceof C
                 framePadding=framePadding,
             )
             if not outputPath:
+                self.core.popup("Could not generate output path.")
                 return None
 
         if not os.path.exists(os.path.dirname(outputPath)):
@@ -1175,16 +1176,19 @@ if (comp) {
 }""" % (useCurrent, composition, outputPath.replace("\\", "/"), template, setOutput, ame)
         result = self.sendCmd(cmd)
         if not result:
+            logger.debug("Failed to send command to After Effects.")
             return None
 
         result = result.decode("utf-8")
         if result == "null":
+            logger.debug("No result returned from After Effects.")
             return None
 
         result = eval(result)
         if result["result"] is True:
             return outputPath
         else:
+            logger.debug("Failed to start render. Result: %s", result)
             return None
 
     @err_catcher(name=__name__)
@@ -1647,6 +1651,9 @@ class RenderDlg(QDialog):
                 template=template,
                 useAME=useAME,
             )
+            if not outputpath:
+                self.core.popup("Could not add the composition to the render queue. Check the composition, output settings, and connection to After Effects, then retry.", parent=self)
+                return
             self.saveVersionInfo(os.path.dirname(outputpath))
         elif button.text() == "Render":
             if not self.validate():

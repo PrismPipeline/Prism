@@ -262,6 +262,8 @@ class Prism_PureRef_externalAccess_Functions(object):
             return
 
         args = [exe] + media
+        if platform.system() == "Darwin" and exe.rstrip("/\\").endswith(".app"):
+            args = ["open", "-a"] + args
         subprocess.Popen(args)
 
     @err_catcher(name=__name__)

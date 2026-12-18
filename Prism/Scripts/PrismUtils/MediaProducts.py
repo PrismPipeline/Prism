@@ -1957,8 +1957,9 @@ class MediaProducts(object):
             try:
                 shutil.rmtree(vpath)
             except Exception as e:
-                if self.core.pb and allowClear:
-                    self.core.pb.mediaBrowser.lw_version.clearSelection()
+                mediaBrowser = getattr(self.core.pb, "mediaBrowser", None)
+                if mediaBrowser and allowClear:
+                    mediaBrowser.lw_version.clearSelection()
                     return self.deleteMasterVersion(path, isFilepath=isFilepath, mediaType=mediaType, allowClear=False, allowRename=allowRename)
 
                 if allowRename:

@@ -80,6 +80,41 @@ class Prism_Nuke_externalAccess_Functions(object):
         self.core.registerCallback(
             "getAvailableSceneBuildingSteps", self.getAvailableSceneBuildingSteps, plugin=self.plugin
         )
+        self.core.registerCallback(
+            "getAppsForScenefile", self.getAppsForScenefile, plugin=self.plugin
+        )
+
+    @err_catcher(name=__name__)
+    def getAppsForScenefile(self, filepath: str) -> List[Dict[str, Any]]:
+        """Get Nuke and NukeX launch options for a supported script.
+
+        Uses the Nuke executable override. Existing executable paths use
+        argument lists; other overrides are preserved as shell commands.
+        Explicit menu choices are independent of the default Nuke version setting.
+        """
+        _, ext = os.path.splitext(filepath)
+        apps = []
+        if ext in self.plugin.sceneFormats:
+            nukePath = self.core.getExecutableOverride(self.plugin.pluginName)
+            if nukePath:
+                executable = nukePath
+                if executable.startswith('"') and executable.endswith('"'):
+                    executable = executable[1:-1]
+
+                isExecutable = os.path.isfile(os.path.expandvars(executable))
+                if isExecutable:
+                    nukePath = executable
+
+                for name, flags in [("Nuke", []), ("NukeX", ["--nukex"])]:
+                    apps.append({
+                        "name": name,
+                        "path": [nukePath] + flags,
+                        "icon": self.plugin.appIcon,
+                        "pluginName": self.plugin.pluginName,
+                        "shell": not isExecutable,
+                    })
+
+        return apps
 
     @err_catcher(name=__name__)
     def userSettings_loadUI(self, origin: Any, tab: QWidget) -> None:
@@ -338,6 +373,18 @@ class Prism_Nuke_externalAccess_Functions(object):
             return {"combine": True, "results": []}
         
         steps = self.core.entities.getDefaultSceneBuildingSteps()
+        for step in steps:
+            if step["name"] == "importProducts":
+                step["function"] = "self.core.appPlugin.buildSceneImportProducts"
+                step["description"] += " Paste Nuke scripts without prompting and arrange imported setups side by side. Enable Import as camera to load custom-named camera products."
+                step["settings"].append(
+                    {
+                        "type": "checkbox",
+                        "name": "importAsCamera",
+                        "label": "Import as camera",
+                        "value": False,
+                    }
+                )
 
         nukeSteps = [
             {
@@ -345,12 +392,18 @@ class Prism_Nuke_externalAccess_Functions(object):
                 "label": "Load Media",
                 "function": "self.core.appPlugin.buildSceneLoadMedia",
                 "get_update_data": "self.core.appPlugin.buildSceneGetLoadMediaUpdateData",
-                "description": "Load matching media identifiers as Read nodes and keep them up-to-date.",
+                "description": "Load matching media identifiers as Read nodes beside existing setups and keep them up-to-date. Optionally create a Write node.",
                 "settings": [
                     {
                         "type": "lineedit",
                         "label": "Identifiers:",
                         "value": "plate*, light*",
+                    },
+                    {
+                        "type": "checkbox",
+                        "name": "createWriteNode",
+                        "label": "Create Write Node",
+                        "value": True,
                     }
                 ]
             }

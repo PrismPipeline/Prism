@@ -1021,6 +1021,17 @@ QHeaderView::down-arrow:hover {
     image: url("qss:images/down_arrow_lighter.png");
 }
 
+/* Cancel the arrow's layout width so Qt keeps sorted header labels unchanged. */
+QHeaderView::up-arrow:horizontal,
+QHeaderView::down-arrow:horizontal {
+    subcontrol-origin: padding;
+    subcontrol-position: top center;
+    width: 10px;
+    height: 6px;
+    padding: 0px;
+    margin: 3px -5px 0px -5px;
+}
+
 /* Group header inside Property Editor (FreeCAD custom widget) */
 Gui--PropertyEditor--PropertyEditor {
     qproperty-groupTextColor: @tableHeader;

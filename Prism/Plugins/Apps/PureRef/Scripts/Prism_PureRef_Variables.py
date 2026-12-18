@@ -66,7 +66,7 @@ class Prism_PureRef_Variables(object):
             core: PrismCore instance.
             plugin: Plugin instance.
         """
-        self.version = "v2.1.4.1"
+        self.version = "v2.1.5"
         self.pluginName = "PureRef"
         self.pluginType = "App"
         self.appShortName = "PureRef"

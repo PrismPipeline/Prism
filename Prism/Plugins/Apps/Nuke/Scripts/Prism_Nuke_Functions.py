@@ -370,11 +370,12 @@ class Prism_Nuke_Functions(object):
     def dropHandler(self, mimeType: str, text: str) -> Optional[bool]:
         """Handle drag-and-drop of media files into Nuke.
         
-        Creates Read nodes for dropped image sequences or files.
+        Creates one Read per dropped image sequence or file. Accepts multiple
+        local file URLs or newline-separated paths and ignores URI-list comments.
         
         Args:
             mimeType: MIME type of dropped data
-            text: File or directory path that was dropped
+            text: Dropped file/directory paths or a local file URI list
             
         Returns:
             True if media was imported successfully, None otherwise
@@ -382,43 +383,62 @@ class Prism_Nuke_Functions(object):
         if not getattr(self.core, "projectPath", None):
             return
 
-        text = text.replace("\\", "/")
         useRel = self.core.getConfig("nuke", "useRelativePaths", dft=False, config="user")
-        try:
-            isDir = os.path.isdir(text)
-        except Exception:
-            return None
+        srcs = []
+        for path in text.splitlines():
+            if not path.strip() or (mimeType == "text/uri-list" and path.startswith("#")):
+                continue
 
-        if isDir:
-            srcs = self.core.media.getImgSources(text)
-        elif os.path.isfile(text):
-            srcs = [text]
-        else:
+            if path.startswith("file:"):
+                url = QUrl(path)
+                if not url.isLocalFile():
+                    return
+
+                path = url.toLocalFile()
+            elif "://" in path:
+                return
+
+            path = path.replace("\\", "/")
+            if os.path.isdir(path):
+                srcs.extend(self.core.media.getImgSources(path))
+            elif os.path.isfile(path):
+                srcs.append(path)
+            else:
+                return
+
+        if not srcs or any(
+            os.path.splitext(src)[1].lower() not in self.core.media.supportedFormats
+            for src in srcs
+        ):
             return
 
         success = False
+        importedSources = set()
         for src in srcs:
-            if os.path.splitext(src)[1] not in self.core.media.supportedFormats:
-                continue
-
             if "#"*self.core.framePadding not in src:
                 src = self.core.media.getSequenceFromFilename(src)
 
+            sourceKey = os.path.normcase(os.path.normpath(src))
+            if sourceKey in importedSources:
+                continue
+
+            importedSources.add(sourceKey)
             if "#"*self.core.framePadding in src:
                 files = self.core.media.getFilesFromSequence(src)
-                start, end = self.core.media.getFrameRangeFromSequence(files)
-                if start and end and start != "?" and end != "?":
-                    src += " %s-%s" % (start, end)
+                if files:
+                    start, end = self.core.media.getFrameRangeFromSequence(files)
+                    if start and end and start != "?" and end != "?":
+                        src += " %s-%s" % (start, end)
 
-            if useRel and text.replace("\\", "/").startswith(self.core.projectPath.replace("\\", "/")):
+            if useRel and src.startswith(self.core.projectPath.replace("\\", "/")):
                 src = self.makePathRelative(src)
 
-            read_node = nuke.createNode("Read", inpanel=False)
+            read_node = self._createMediaReadNode(inpanel=False)
             read_node["file"].fromUserText(src)
             success = True
             
-            if success:
-                return True
+        if success:
+            return True
 
     @err_catcher(name=__name__)
     def makePathRelative(self, path: str) -> str:
@@ -526,7 +546,7 @@ class Prism_Nuke_Functions(object):
             origin.startAutosaveTimer()
 
         if os.getenv("PRISM_NUKE_CHECK_MEDIA_ON_SCENE_OPEN", "1") == "1":
-            dlg = MediaVersionsDialog(self)
+            dlg = MediaVersionsDialog(self, useSelectedReadNodes=False)
             if dlg.getOutdatedMedia():
                 msgStr = "There are new media versions available."
                 msg = self.core.popupQuestion(
@@ -552,7 +572,7 @@ class Prism_Nuke_Functions(object):
         """
         result = button.text()
         if result == "Show Versions...":
-            self.openMediaVersionsDialog()
+            self.openMediaVersionsDialog(useSelectedReadNodes=False)
 
     @err_catcher(name=__name__)
     def getCurrentFileName(self, origin: Any, path: bool = True) -> str:
@@ -859,6 +879,28 @@ class Prism_Nuke_Functions(object):
         """
         return True
 
+    def sm_import_isImportMissing(self, origin: Any) -> bool:
+        """Check for a camera or geometry node referencing the import path."""
+        path = os.path.normcase(os.path.normpath(origin.getImportPath()))
+        if os.path.splitext(path)[1].lower() not in [
+            ".obj", ".fbx", ".abc", ".usd", ".usda", ".usdc", ".usdz",
+        ]:
+            return False
+
+        data = self.core.paths.getCachePathData(origin.getImportPath()) or {}
+        isShotcam = data.get("product") == self.core.products.getShotcamProductName()
+        for node in nuke.allNodes(recurseGroups=True):
+            nodeClass = node.Class()
+            if not nodeClass.startswith("Camera") and (
+                isShotcam or not nodeClass.startswith("ReadGeo")
+            ):
+                continue
+            for name in ("file", "file_link"):
+                knob = node.knob(name)
+                if knob and knob.value() and os.path.normcase(os.path.normpath(knob.value())) == path:
+                    return False
+        return True
+
     @err_catcher(name=__name__)
     def readNode_onBrowseClicked(self, node: Any, quiet: bool = False) -> None:
         """Handle Browse button click on Read node.
@@ -886,12 +928,16 @@ class Prism_Nuke_Functions(object):
     def readNode_mediaSelected(self, node: Any, version: Dict[str, Any]) -> None:
         """Handle media selection from browser for Read node.
         
-        Sets the selected media version as the Read node's file path.
+        Sets the selected media version, warning if the target Read node is missing.
         
         Args:
             node: The Read node
             version: Selected media version context
         """
+        if node is None:
+            self.core.popup("Cannot apply the selected media because the target Read node is unavailable. Open Browse from the Read node again.")
+            return
+
         mediaFiles = self.core.mediaProducts.getFilesFromContext(version)
         validFiles = self.core.media.filterValidMediaFiles(mediaFiles)
         if not validFiles:
@@ -928,9 +974,31 @@ class Prism_Nuke_Functions(object):
 
     @err_catcher(name=__name__)
     def createReadWithBrowse(self) -> None:
-        """Create a new Read node and immediately open media browser."""
-        readNode = nuke.createNode("Read")
+        """Browse media for a single selected Read, otherwise create a new Read."""
+        selected = nuke.selectedNodes()
+        if len(selected) == 1 and selected[0].Class() == "Read":
+            self.readNode_onBrowseClicked(selected[0])
+            return
+
+        readNode = self._createMediaReadNode()
         self.readNode_onBrowseClicked(readNode, quiet=True)
+
+    def _createMediaReadNode(self, *args: Any, **kwargs: Any) -> Any:
+        """Create a Read above selected, input-free Dots and connect them."""
+        dots = [
+            node for node in nuke.selectedNodes()
+            if node.Class() == "Dot" and node.input(0) is None
+        ]
+        readNode = nuke.createNode("Read", *args, **kwargs)
+        for dot in dots:
+            dot.setInput(0, readNode)
+
+        if dots:
+            dot = min(dots, key=lambda node: node.ypos())
+            readNode.setXpos(int(dot.xpos() + (dot.screenWidth() - readNode.screenWidth()) / 2))
+            readNode.setYpos(dot.ypos() - readNode.screenHeight() - 50)
+
+        return readNode
 
     @err_catcher(name=__name__)
     def getIdentifierFromNode(self, node: Any) -> str:
@@ -986,7 +1054,7 @@ class Prism_Nuke_Functions(object):
 
     @err_catcher(name=__name__)
     def getRenderVersionFromWriteNode(self, node: Any) -> Optional[str]:
-        """Get render version string from Write node knobs.
+        """Get render or product version from the corresponding Write node knobs.
         
         Args:
             node: The Write node or group
@@ -1001,7 +1069,8 @@ class Prism_Nuke_Functions(object):
             autoversionKnob = None
 
         if autoversionKnob and not autoversionKnob.value():
-            intVersion = node.knob("renderversion").value()
+            knobName = "productversion" if node.Class() == "WriteGeo" else "renderversion"
+            intVersion = node.knob(knobName).value()
             version = self.core.versionFormat % intVersion
 
         return version
@@ -1173,7 +1242,11 @@ class Prism_Nuke_Functions(object):
                     "Nuke Render - error - %s" % res.get("details", "preRender hook returned False")
                 ]
 
-        self.core.saveScene(versionUp=False, prismReq=False)
+        saveScene = os.getenv("PRISM_NUKE_AUTO_SAVE_SCENE_ON_RENDER", "1") == "1"
+        versionUp = os.getenv("PRISM_NUKE_RENDER_INCREMENT_SCENE", "0") == "1"
+        if saveScene:
+            self.core.saveScene(versionUp=versionUp, prismReq=versionUp)
+
         if start is None:
             node.knob("Render").execute()
         else:
@@ -1317,9 +1390,10 @@ class Prism_Nuke_Functions(object):
         if not self.dlg_version.isValid:
             return
 
-        if group.knob("renderversion"):
+        knobName = "productversion" if group.Class() == "WriteGeo" else "renderversion"
+        if group.knob(knobName):
             self.dlg_version.versionSelected.connect(lambda x: group.knob("autoversion").setValue(0))
-            self.dlg_version.versionSelected.connect(group.knob("renderversion").setValue)
+            self.dlg_version.versionSelected.connect(group.knob(knobName).setValue)
 
         self.dlg_version.show()
 
@@ -1415,13 +1489,23 @@ class Prism_Nuke_Functions(object):
     def onPreMediaPlayerDragged(self, origin: Any, urlList: List[str]) -> None:
         """Handle pre-drag event for media player.
         
-        Limits to first URL only.
+        Keeps one representative file per sequence and preserves all distinct
+        media sources and folders, so batch drags create one Read per source.
         
         Args:
             origin: The media player instance
             urlList: List of URLs being dragged (modified in-place)
         """
-        urlList[:] = [urlList[0]]
+        sources = []
+        seen = set()
+        for path in urlList:
+            source = path if os.path.isdir(path) else self.core.media.getSequenceFromFilename(path)
+            sourceKey = os.path.normcase(os.path.normpath(source))
+            if sourceKey not in seen:
+                seen.add(sourceKey)
+                sources.append(path)
+
+        urlList[:] = sources
 
     @err_catcher(name=__name__)
     def newScene(self, force: bool = False) -> bool:
@@ -1471,7 +1555,9 @@ class Prism_Nuke_Functions(object):
     def importImages(self, filepath: Optional[str] = None, mediaBrowser: Optional[Any] = None, parent: Optional[Any] = None) -> None:
         """Import images into Nuke.
         
-        Provides options to import current AOV, all AOVs, or layout all AOVs.
+        Imports all selected versions, or the latest version per selected
+        identifier, using their default AOVs. Single selections provide options
+        to import the current AOV, all AOVs, or layout all AOVs.
         
         Args:
             filepath: File path to import
@@ -1479,7 +1565,7 @@ class Prism_Nuke_Functions(object):
             parent: Parent widget for dialogs
         """
         if mediaBrowser:
-            if mediaBrowser.origin.getCurrentAOV() and mediaBrowser.origin.w_preview.cb_layer.count() > 1:
+            if mediaBrowser.seq and mediaBrowser.origin.getCurrentAOV() and mediaBrowser.origin.w_preview.cb_layer.count() > 1:
                 fString = "Please select an import option:"
                 buttons = ["Current AOV", "All AOVs", "Layout all AOVs"]
                 parent = parent or mediaBrowser.origin.projectBrowser
@@ -1497,13 +1583,14 @@ class Prism_Nuke_Functions(object):
                 return
 
     @err_catcher(name=__name__)
-    def importMedia(self, filepath: str, start: Optional[int] = None, end: Optional[int] = None) -> Any:
+    def importMedia(self, filepath: str, start: Optional[int] = None, end: Optional[int] = None, readNode: Any = None) -> Any:
         """Import media file(s) as a Read node.
         
         Args:
             filepath: Path to media file or sequence
             start: Start frame for sequence
             end: End frame for sequence
+            readNode: Optional existing Read node to update.
             
         Returns:
             The created Read node
@@ -1525,7 +1612,7 @@ class Prism_Nuke_Functions(object):
         if self.core.getConfig("nuke", "useRelativePaths", dft=False, config="user"):
             filepath = self.makePathRelative(filepath)
 
-        read_node = nuke.createNode("Read", inpanel=False)
+        read_node = readNode if readNode is not None else self._createMediaReadNode(inpanel=False)
         read_node["file"].fromUserText(filepath)
         return read_node
 
@@ -1545,8 +1632,7 @@ class Prism_Nuke_Functions(object):
             if self.core.getConfig("nuke", "useRelativePaths", dft=False, config="user"):
                 filePath = self.makePathRelative(filePath)
 
-            node = nuke.createNode(
-                "Read",
+            node = self._createMediaReadNode(
                 "file \"%s\"" % filePath,
                 False,
             )
@@ -1571,8 +1657,7 @@ class Prism_Nuke_Functions(object):
             if self.core.getConfig("nuke", "useRelativePaths", dft=False, config="user"):
                 filePath = self.makePathRelative(filePath)
 
-            node = nuke.createNode(
-                "Read",
+            node = self._createMediaReadNode(
                 "file \"%s\"" % filePath,
                 False,
             )
@@ -2168,6 +2253,36 @@ class Prism_Nuke_Functions(object):
         self.core.appPlugin.refreshOcio()
 
     @err_catcher(name=__name__)
+    def buildSceneImportProducts(self, step: Dict[str, Any], context: Dict[str, Any]) -> None:
+        """Import tagged products side by side, pasting scripts without prompting."""
+        importAsCamera = any(
+            setting.get("value", False)
+            for setting in step.get("settings") or []
+            if setting.get("name") == "importAsCamera"
+            or setting.get("label") == "Import as camera"
+        )
+        self.core.entities.buildSceneImportProducts(
+            step, context, settings={"importAsCamera": importAsCamera}
+        )
+
+    @err_catcher(name=__name__)
+    def _layoutImportedNodes(self, existingNodes: List[Any]) -> None:
+        """Place newly imported top-level nodes beside the existing graph as a unit."""
+        allNodes = nuke.allNodes()
+        newNodes = [node for node in allNodes if node not in existingNodes]
+        if not newNodes:
+            return
+
+        previousNodes = [node for node in allNodes if node in existingNodes]
+        targetX = max(node.xpos() + node.screenWidth() for node in previousNodes) + 200 if previousNodes else 0
+        targetY = min(node.ypos() for node in previousNodes) if previousNodes else 0
+        offsetX = targetX - min(node.xpos() for node in newNodes)
+        offsetY = targetY - min(node.ypos() for node in newNodes)
+        for node in newNodes:
+            node.setXpos(node.xpos() + offsetX)
+            node.setYpos(node.ypos() + offsetY)
+
+    @err_catcher(name=__name__)
     def _getBuildSceneLoadMediaPatterns(self, step: Dict[str, Any]) -> List[str]:
         patterns = []
         for setting in step.get("settings") or []:
@@ -2201,7 +2316,8 @@ class Prism_Nuke_Functions(object):
         return [x for x in matchingIdfs if x]
 
     @err_catcher(name=__name__)
-    def _getBuildSceneExpectedMediaEntries(self, step: Dict[str, Any], context: Dict[str, Any]) -> List[Dict[str, str]]:
+    def _getBuildSceneExpectedMediaEntries(self, step: Dict[str, Any], context: Dict[str, Any]) -> List[Dict[str, Any]]:
+        step["_sceneBuildingMessages"] = []
         selectedIdentifiers = {idf.lower() for idf in self._getBuildSceneMatchingMediaIdentifiers(step, context)}
         if not selectedIdentifiers:
             return []
@@ -2213,11 +2329,11 @@ class Prism_Nuke_Functions(object):
             if idfName.lower() not in selectedIdentifiers:
                 continue
 
-            version = self.core.mediaProducts.getVersion(context, idfName, mediaType=idf.get("mediaType"))
+            version = self.core.entities.getSceneBuildingMediaVersion(step, context, idf)
             if not version:
                 continue
 
-            mediaPath = self.core.mediaProducts.getFileFromVersion(version, findExisting=True)
+            mediaPath = self.core.mediaProducts.getFileFromVersion(dict(version), findExisting=True)
             if not mediaPath:
                 continue
 
@@ -2225,10 +2341,37 @@ class Prism_Nuke_Functions(object):
                 {
                     "identifier": idfName,
                     "path": mediaPath.replace("\\", "/"),
+                    "version": version,
                 }
             )
 
         return entries
+
+    def _getBuildSceneMediaReadMatches(self, expected: Dict[str, Any], readNodes: List[Any]) -> List[Any]:
+        expectedCandidates = set(self._getNukeMediaPathCandidates(expected["path"]))
+        expectedData = expected["version"]
+        keys = ("type", "asset_path", "episode", "sequence", "shot", "identifier")
+        matches = []
+        for node in readNodes:
+            if not node.knob("file"):
+                continue
+
+            path = self._normalizeNukeMediaPath(node.knob("file").value())
+            if expectedCandidates.intersection(self._getNukeMediaPathCandidates(path)):
+                matches.append(node)
+                continue
+
+            data = self.core.mediaProducts.getDataFromFilepath(path) or {}
+            if not data.get("identifier") or not expectedData.get("identifier"):
+                continue
+            if any((data.get(key) or "") != (expectedData.get(key) or "") for key in keys):
+                continue
+            if (data.get("mediaType") or "3drenders") != (expectedData.get("mediaType") or "3drenders"):
+                continue
+
+            matches.append(node)
+
+        return matches
 
     @err_catcher(name=__name__)
     def _normalizeNukeMediaPath(self, path: str) -> str:
@@ -2285,57 +2428,34 @@ class Prism_Nuke_Functions(object):
         if not expectedEntries:
             return {
                 "action": "no change",
-                "summary": self.core.tr("No matching media identifiers found."),
+                "summary": "\n".join(step.get("_sceneBuildingMessages") or [self.core.tr("No matching media identifiers found.")]),
             }
 
-        readNodes = nuke.allNodes("Read")
-        nodeEntries = []
-        for readNode in readNodes:
-            if not readNode.knob("file"):
-                continue
-
-            curPath = readNode.knob("file").value()
-            candidates = self._getNukeMediaPathCandidates(curPath)
-            if not candidates:
-                continue
-
-            nodeEntries.append(
-                {
-                    "node": readNode,
-                    "name": readNode.name(),
-                    "candidates": candidates,
-                    "path": candidates[0],
-                }
-            )
+        readNodes = [] if context.get("_sceneBuildingNewScene") else nuke.allNodes("Read")
 
         missingEntries = []
         outdatedNodes = []
         outdatedDetails = {}
         for expected in expectedEntries:
-            expectedCandidates = self._getNukeMediaPathCandidates(expected.get("path") or "")
-            if not expectedCandidates:
-                continue
-
-            match = None
-            for nodeData in nodeEntries:
-                if set(expectedCandidates).intersection(set(nodeData["candidates"])):
-                    match = nodeData
-                    break
-
-            if not match:
+            matches = self._getBuildSceneMediaReadMatches(expected, readNodes)
+            if not matches:
                 missingEntries.append(expected)
                 continue
 
-            latestVersion = self.core.mediaProducts.getLatestVersionFromFilepath(match["path"])
-            if self._isNukeReadNodeOutdated(match.get("node"), latestVersion=latestVersion):
-                nodeName = match.get("name") or match.get("path") or ""
+            latestVersion = expected["version"]
+            for readNode in matches:
+                if not self._isNukeReadNodeOutdated(readNode, latestVersion=latestVersion):
+                    continue
+
+                nodeName = readNode.name()
                 outdatedNodes.append(nodeName)
-                currentData = self.core.mediaProducts.getDataFromFilepath(match["path"]) or {}
+                currentPath = readNode.knob("file").value()
+                currentData = self.core.mediaProducts.getDataFromFilepath(self._normalizeNukeMediaPath(currentPath)) or {}
                 latestPath = self.core.mediaProducts.getFileFromVersion(
                     dict(latestVersion), aov=currentData.get("aov"), findExisting=True
                 )
                 outdatedDetails[nodeName] = {
-                    "current": match["node"].knob("file").value(),
+                    "current": currentPath,
                     "latest": latestPath or latestVersion.get("path") or "",
                 }
 
@@ -2348,7 +2468,10 @@ class Prism_Nuke_Functions(object):
         else:
             summary = ""
 
-        issueLines = []
+        messages = step.get("_sceneBuildingMessages") or []
+        if messages:
+            summary = "\n".join(([summary] if summary else []) + messages)
+        issueLines = list(messages)
         for entry in missingEntries:
             issueLines.append(self.core.tr("Missing Read for '%s': %s") % (entry.get("identifier"), entry.get("path")))
         for nodeName in sorted(set(outdatedNodes)):
@@ -2677,8 +2800,21 @@ class Prism_Nuke_Functions(object):
             step: Step settings dict.
             context: Current scene building context dict with entity, department, task info.
         """
-        matchingIdfs = self._getBuildSceneMatchingMediaIdentifiers(step, context)
-        self.loadMediaForEntity(context, matchingIdfs)
+        entries = self._getBuildSceneExpectedMediaEntries(step, context)
+        if entries:
+            createWriteNode = next(
+                (
+                    setting.get("value", True)
+                    for setting in step.get("settings") or []
+                    if setting.get("name") == "createWriteNode"
+                    or setting.get("label") == "Create Write Node"
+                ),
+                True,
+            )
+            self.loadMediaForEntity(
+                context, [], mediaEntries=entries, createWriteNode=createWriteNode,
+                autoLayout=True,
+            )
 
     @err_catcher(name=__name__)
     def buildSceneMultishotSetup(self, step: Dict[str, Any], context: Dict[str, Any]) -> None:
@@ -2725,57 +2861,94 @@ class Prism_Nuke_Functions(object):
         self.loadShotsIntoNuke(shots)
 
     @err_catcher(name=__name__)
-    def loadMediaForEntity(self, entity: Dict[str, Any], identifiers: list[str]) -> None:
+    def loadMediaForEntity(self, entity: Dict[str, Any], identifiers: list[str], mediaEntries: Optional[List[Dict[str, Any]]] = None, createWriteNode: bool = True, autoLayout: bool = False) -> None:
         """Load media files for an entity based on specified identifiers.
         
         Args:
             entity: The entity dictionary containing media information.
             identifiers: List of identifier strings to filter media.
+            mediaEntries: Optional resolved scene-building targets.
+            createWriteNode: Create a Write or WritePrism node after the reads.
+            autoLayout: Place new nodes beside the existing graph.
         """
-        idfs = self.core.mediaProducts.getIdentifiersFromEntity(entity)
         mediaPaths = []
-        identifiers = [idf.lower() for idf in identifiers]
+        if mediaEntries is not None:
+            existingReads = nuke.allNodes("Read")
+            for entry in mediaEntries:
+                matches = self._getBuildSceneMediaReadMatches(entry, existingReads)
+                if not matches:
+                    mediaPaths.append(entry["path"])
+                    continue
 
-        import fnmatch
-        for idf in idfs:
-            idfName = idf["identifier"].lower()
-            if idfName not in identifiers:
-                continue
+                for readNode in matches:
+                    if not self._isNukeReadNodeOutdated(readNode, latestVersion=entry["version"]):
+                        continue
+                    currentPath = self._normalizeNukeMediaPath(readNode.knob("file").value())
+                    currentData = self.core.mediaProducts.getDataFromFilepath(currentPath) or {}
+                    targetPath = self.core.mediaProducts.getFileFromVersion(
+                        dict(entry["version"]), aov=currentData.get("aov"), findExisting=True
+                    )
+                    if targetPath:
+                        self.importMedia(targetPath, readNode=readNode)
 
-            version = self.core.mediaProducts.getVersion(entity, idf["identifier"], mediaType=idf.get("mediaType"))
-            if not version:
-                continue
+            if not mediaPaths:
+                return
+        else:
+            idfs = self.core.mediaProducts.getIdentifiersFromEntity(entity)
+            identifiers = [idf.lower() for idf in identifiers]
+            for idf in idfs:
+                idfName = idf["identifier"].lower()
+                if idfName not in identifiers:
+                    continue
 
-            platePath = self.core.mediaProducts.getFileFromVersion(version, findExisting=True)
-            if platePath:
-                mediaPaths.append(platePath)
+                version = self.core.mediaProducts.getVersion(entity, idf["identifier"], mediaType=idf.get("mediaType"))
+                if not version:
+                    continue
 
+                platePath = self.core.mediaProducts.getFileFromVersion(version, findExisting=True)
+                if platePath:
+                    mediaPaths.append(platePath)
+
+        existingNodes = nuke.allNodes() if autoLayout else []
         readNodes = []
         for idx, mediaPath in enumerate(mediaPaths):
+            if autoLayout:
+                for node in nuke.selectedNodes():
+                    node.setSelected(False)
+
             readNode = self.core.appPlugin.importMedia(mediaPath)
             readNode.setXpos(idx * 200)
             readNode.setYpos(0)
             readNodes.append(readNode)
 
-        useWritePrism = self.core.getConfig("nuke", "useWritePrism", dft=False, config="user")
-        if useWritePrism:
-            writeType = "WritePrism"
-        else:
-            writeType = "Write"
+        outputNode = readNodes[0] if readNodes else None
+        if createWriteNode:
+            useWritePrism = self.core.getConfig("nuke", "useWritePrism", dft=False, config="user")
+            if useWritePrism:
+                writeType = "WritePrism"
+            else:
+                writeType = "Write"
 
-        writeNode = nuke.createNode(writeType)
-        if readNodes:
-            writeNode.setInput(0, readNodes[0])
+            writeNode = nuke.createNode(writeType)
+            if readNodes:
+                writeNode.setInput(0, readNodes[0])
 
-        writeNode.setXpos(0)
-        writeNode.setYpos(300)
+            writeNode.setXpos(0)
+            writeNode.setYpos(300)
+            outputNode = writeNode
+
         viewers = [node for node in nuke.allNodes() if node.Class() == "Viewer"]
         if not viewers:
             viewer = nuke.createNode("Viewer")
             viewers = [viewer]
 
-        viewers[0].setInput(0, writeNode)
-        viewers[0].setYpos(400)
+        if outputNode:
+            viewers[0].setInput(0, outputNode)
+        if not autoLayout or viewers[0] not in existingNodes:
+            viewers[0].setYpos(400)
+
+        if autoLayout:
+            self._layoutImportedNodes(existingNodes)
 
     @err_catcher(name=__name__)
     def refreshWriteNodes(self) -> None:
@@ -4434,28 +4607,48 @@ class Prism_Nuke_Functions(object):
         return outputName
 
     @err_catcher(name=__name__)
-    def sm_import_importToApp(self, origin: Any, doImport: Any, update: Any, impFileName: str) -> Dict[str, Any]:
+    def sm_import_importToApp(
+        self, origin: Any, doImport: Any, update: Any, impFileName: str,
+        settings: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """Import file into Nuke.
         
-        Handles .nk scripts (pasted, livegroup, precomp) and 3D files (obj, fbx, abc).
+        Handles Nuke scripts, geometry, shotcam products as cameras, and USD
+        products through the USD plugin.
         
         Args:
             origin: The import state instance
             doImport: Import mode
             update: Update mode
             impFileName: File path to import
+            settings: Optional import settings; importAsCamera forces camera loading
+                for supported camera formats regardless of the product name.
+                quiet pastes scripts without prompting; autoLayout places new nodes
+                beside the existing graph.
             
         Returns:
             Dictionary with result and doImport keys
         """
         fileName = os.path.splitext(os.path.basename(impFileName))
         result = False
+        autoLayout = (settings or {}).get("autoLayout", False)
+        existingNodes = nuke.allNodes() if autoLayout else []
+        if autoLayout:
+            for node in nuke.selectedNodes():
+                node.setSelected(False)
 
         ext = fileName[1].lower()
+        cacheData = {}
+        if ext in [".fbx", ".abc", ".usd", ".usda", ".usdc", ".usdz"]:
+            cacheData = self.core.paths.getCachePathData(impFileName) or {}
+
         if ext in self.plugin.sceneFormats:
             path = impFileName.replace("\\", "/")
-            msg = "How do you want to import the nuke script?"
-            result = self.core.popupQuestion(msg, buttons=["Paste Nodes", "Livegroup", "Precomp"])
+            if (settings or {}).get("quiet", False):
+                result = "Paste Nodes"
+            else:
+                msg = "How do you want to import the nuke script?"
+                result = self.core.popupQuestion(msg, buttons=["Paste Nodes", "Livegroup", "Precomp"])
             if result == "Paste Nodes":
                 try:
                     result = nuke.nodePaste(path)
@@ -4472,6 +4665,22 @@ class Prism_Nuke_Functions(object):
             elif result == "Precomp":
                 nuke.createNode("Precomp", "file \"%s\"" % path)
 
+        elif (
+            ext in [".fbx", ".abc", ".usd", ".usda", ".usdc", ".usdz"]
+            and (
+                (settings or {}).get("importAsCamera", False)
+                or cacheData.get("product") == self.core.products.getShotcamProductName()
+            )
+        ):
+            node = self.importCamera(cacheData, impFileName)
+            result = [node] if node else False
+        elif ext in [".usd", ".usda", ".usdc", ".usdz"]:
+            usdPlugin = self.core.getPlugin("USD")
+            if not usdPlugin:
+                self.core.popup("The USD plugin is required to import USD products.")
+                return {"result": False, "doImport": doImport}
+
+            result = usdPlugin.importUsd(impFileName, showSettings=False)
         elif ext in [".obj", ".fbx", ".abc"]:
             path = impFileName.replace("\\", "/")
             node_read = nuke.nodes.ReadGeo2()
@@ -4484,6 +4693,9 @@ class Prism_Nuke_Functions(object):
         else:
             self.core.popup("Format is not supported.")
             return {"result": False, "doImport": doImport}
+
+        if autoLayout:
+            self._layoutImportedNodes(existingNodes)
 
         return {"result": result, "doImport": doImport}
 
@@ -4524,7 +4736,7 @@ class Prism_Nuke_Functions(object):
                 pathC = widget.model().columnCount() - 1
                 path = widget.model().index(row, pathC).data()
                 ext = os.path.splitext(path)[1]
-                if ext in [".fbx", ".abc"]:
+                if ext in [".fbx", ".abc", ".usd", ".usda", ".usdc", ".usdz"]:
                     item = origin.tw_identifier.currentItem()
                     data = item.data(0, Qt.UserRole)
                     action = QAction("Import Camera", origin)
@@ -4537,19 +4749,21 @@ class Prism_Nuke_Functions(object):
                         menu.insertAction(0, action)
 
     @err_catcher(name=__name__)
-    def openMediaVersionsDialog(self) -> None:
+    def openMediaVersionsDialog(self, useSelectedReadNodes: bool = True) -> None:
         """Open media versions management dialog.
         
         Shows dialog to update Read nodes to latest media versions.
+        Args:
+            useSelectedReadNodes: If True, only selected Read nodes are considered in the dialog. If False, all Read nodes are included.
         """
         if hasattr(self, "dlg_mediaVersions") and self.core.isObjectValid(self.dlg_mediaVersions) and self.dlg_mediaVersions.isVisible():
             self.dlg_mediaVersions.close()
 
-        self.dlg_mediaVersions = MediaVersionsDialog(self, useSelectedReadNodes=True)
+        self.dlg_mediaVersions = MediaVersionsDialog(self, useSelectedReadNodes=useSelectedReadNodes)
         self.dlg_mediaVersions.show()
 
     @err_catcher(name=__name__)
-    def importShotcam(self, shot: dict = None, quiet: bool = False) -> None:
+    def importShotcam(self, shot: dict = None, quiet: bool = False) -> bool:
         """Import camera from a shot.
         
         Args:
@@ -5364,14 +5578,24 @@ class VersionDlg(QDialog):
         self.node = node
         self.group = group
         self.isValid = False
+        self.navigationPending = False
+        self.identifiersReady = False
+        self.showRequested = False
         self.setupUi()
+
+    def show(self) -> None:
+        """Defer opening the picker until navigation confirms valid versions."""
+        self.showRequested = True
+        if self.isValid and not self.navigationPending:
+            super(VersionDlg, self).show()
 
     @err_catcher(name=__name__)
     def setupUi(self) -> None:
-        """Setup version selection dialog UI with MediaBrowser.
+        """Setup a product version list for WriteGeo, otherwise a MediaBrowser.
         
         Validates scene is saved in Prism project and node has identifier.
         Creates UI with embedded MediaBrowser and accept/cancel buttons.
+        Validates the identifier and versions after asynchronous navigation.
         """
         filepath = self.core.getCurrentFileName()
         entity = self.core.getScenefileData(filepath)
@@ -5380,8 +5604,8 @@ class VersionDlg(QDialog):
             self.core.popup(msg)
             return
 
-        identifier = self.plugin.getIdentifierFromNode(self.group)
-        if not identifier:
+        self.identifier = self.plugin.getIdentifierFromNode(self.group)
+        if not self.identifier:
             msg = "Please enter an identifier in the settings of this node first."
             self.core.popup(msg)
             return
@@ -5391,24 +5615,30 @@ class VersionDlg(QDialog):
         elif entity.get("type") == "shot":
             entityName = self.core.entities.getShotName(entity)
 
-        title = "Select version (%s - %s)" % (entityName, identifier)
+        title = "Select version (%s - %s)" % (entityName, self.identifier)
 
         self.setWindowTitle(title)
         self.core.parentWindow(self)
 
-        import MediaBrowser
-        self.w_browser = MediaBrowser.MediaBrowser(core=self.core)
-        self.w_browser.headerHeightSet = True
-        self.w_browser.w_entities.setVisible(False)
-        self.w_browser.w_identifier.setVisible(False)
-        self.w_browser.lw_version.itemDoubleClicked.disconnect()
-        self.w_browser.lw_version.itemDoubleClicked.connect(self.itemDoubleClicked)
+        self.isProduct = self.group.Class() == "WriteGeo"
+        if self.isProduct:
+            self.w_browser = QListWidget()
+            self.w_browser.itemDoubleClicked.connect(self.itemDoubleClicked)
+        else:
+            import MediaBrowser
+            self.w_browser = MediaBrowser.MediaBrowser(core=self.core)
+            self.w_browser.headerHeightSet = True
+            self.w_browser.w_entities.setVisible(False)
+            self.w_browser.w_identifier.setVisible(False)
+            self.w_browser.lw_version.itemDoubleClicked.disconnect()
+            self.w_browser.lw_version.itemDoubleClicked.connect(self.itemDoubleClicked)
 
         self.lo_main = QVBoxLayout()
         self.setLayout(self.lo_main)
 
         self.bb_main = QDialogButtonBox()
-        self.bb_main.addButton("Use Selected Version", QDialogButtonBox.AcceptRole)
+        self.b_useVersion = self.bb_main.addButton("Use Selected Version", QDialogButtonBox.AcceptRole)
+        self.b_useVersion.setEnabled(False)
         self.bb_main.addButton("Cancel", QDialogButtonBox.RejectRole)
 
         self.bb_main.clicked.connect(self.buttonClicked)
@@ -5416,18 +5646,79 @@ class VersionDlg(QDialog):
         self.lo_main.addWidget(self.w_browser)
         self.lo_main.addWidget(self.bb_main)
 
-        self.w_browser.navigate([entity, identifier + " (2d)"])
-        idf = self.w_browser.getCurrentIdentifier()
-        if not idf or idf["identifier"] != identifier:
-            msg = "The identifier \"%s\" doesn't exist yet." % identifier
-            self.core.popup(msg)
+        if self.isProduct:
+            versions = self.core.products.getVersionsFromProduct(entity, self.identifier)
+            versionNames = sorted({
+                version["version"] for version in versions
+                if self.core.products.getIntVersionFromVersionName(version["version"]) is not None
+            }, reverse=True)
+            self.w_browser.addItems(versionNames)
+            if not versionNames:
+                self.core.popup("No version exists under the current identifier.", parent=self)
+                return
+
+            self.w_browser.setCurrentRow(0)
+            self.b_useVersion.setEnabled(True)
+            self.isValid = True
             return
 
+        self.w_browser.setEnabled(False)
+        self.w_browser.identifiersUpdated.connect(self.onIdentifiersUpdated)
+        self.w_browser.versionsUpdated.connect(self.onVersionsUpdated)
+        self.navigationPending = True
+        self.isValid = True
+        context = dict(entity, identifier=self.identifier, mediaType="2drenders")
+        self.w_browser.navigate(context)
+
+    @err_catcher(name=__name__)
+    def onIdentifiersUpdated(self) -> None:
+        """Validate identifiers only after the identifier query has completed."""
+        if not self.navigationPending:
+            return
+
+        idf = self.w_browser.getCurrentIdentifier()
+        if (
+            not idf
+            or idf.get("identifier") != self.identifier
+            or idf.get("mediaType") != "2drenders"
+        ):
+            self.navigationPending = False
+            self.isValid = False
+            msg = "The identifier \"%s\" doesn't exist yet." % self.identifier
+            self.core.popup(msg, parent=self)
+            self.close()
+            return
+
+        self.identifiersReady = True
+
+    @err_catcher(name=__name__)
+    def onVersionsUpdated(self) -> None:
+        """Ignore intermediate empty lists while entity identifiers are loading."""
+        if not self.navigationPending or not self.identifiersReady:
+            return
+
+        self.navigationPending = False
         self.isValid = self.w_browser.lw_version.count() > 0
         if not self.isValid:
             msg = "No version exists under the current identifier."
-            self.core.popup(msg)
+            self.core.popup(msg, parent=self)
+            self.close()
             return
+
+        self.w_browser.setEnabled(True)
+        self.b_useVersion.setEnabled(True)
+        if self.showRequested:
+            self.show()
+
+    def closeEvent(self, event: Any) -> None:
+        self.navigationPending = False
+        self.showRequested = False
+        super(VersionDlg, self).closeEvent(event)
+
+    def reject(self) -> None:
+        self.navigationPending = False
+        self.showRequested = False
+        super(VersionDlg, self).reject()
 
     @err_catcher(name=__name__)
     def itemDoubleClicked(self, item: Any) -> None:
@@ -5448,7 +5739,14 @@ class VersionDlg(QDialog):
             button: Either 'select' string or QPushButton object
         """
         if button == "select" or button.text() == "Use Selected Version":
-            version = self.w_browser.getCurrentVersion()
+            if self.navigationPending:
+                return
+
+            if self.isProduct:
+                item = self.w_browser.currentItem()
+                version = {"version": item.text()} if item else None
+            else:
+                version = self.w_browser.getCurrentVersion()
             if not version:
                 msg = "Invalid version selected."
                 self.core.popup(msg, parent=self)
@@ -5479,6 +5777,7 @@ class ReadMediaDialog(QDialog):
         super(ReadMediaDialog, self).__init__()
         self.plugin = parent
         self.core = self.plugin.core
+        self.projectPath = self.core.projectPath
         self.node = node
         self.isValid = False
         self.setupUi()
@@ -5487,16 +5786,23 @@ class ReadMediaDialog(QDialog):
     def setupUi(self) -> None:
         """Setup media selection dialog UI with MediaBrowser.
         
-        Creates UI with embedded MediaBrowser for navigating entities and selecting media.
+        Restore the session selection, otherwise use the scene entity or Shots.
         """
         filepath = self.core.getCurrentFileName()
         entity = self.core.getScenefileData(filepath)
+        if not entity or entity.get("type") not in ("asset", "shot"):
+            entity = {"type": "shot"}
+
+        previous = getattr(self.plugin, "readMediaSelection", None)
+        if previous and previous[0] == self.projectPath:
+            entity = previous[1]
+
         title = "Select Media"
         self.setWindowTitle(title)
         self.core.parentWindow(self)
 
         import MediaBrowser
-        self.w_browser = MediaBrowser.MediaBrowser(core=self.core)
+        self.w_browser = MediaBrowser.MediaBrowser(core=self.core, refresh=False)
         self.w_browser.headerHeightSet = True
         self.w_browser.lw_version.itemDoubleClicked.disconnect()
         self.w_browser.lw_version.itemDoubleClicked.connect(self.itemDoubleClicked)
@@ -5513,7 +5819,7 @@ class ReadMediaDialog(QDialog):
         self.lo_main.addWidget(self.w_browser)
         self.lo_main.addWidget(self.bb_main)
 
-        self.w_browser.navigate([entity])
+        self.w_browser.entered(navData=entity)
 
     @err_catcher(name=__name__)
     def itemDoubleClicked(self, item: Any) -> None:
@@ -5528,7 +5834,7 @@ class ReadMediaDialog(QDialog):
     def buttonClicked(self, button: Any) -> None:
         """Handle dialog button clicks.
         
-        Retrieves selected media (source, AOV, version, or identifier) and emits signal.
+        Stores confirmed media selections and emits the selected media context.
         
         Args:
             button: Either 'select' string or QPushButton object
@@ -5547,20 +5853,23 @@ class ReadMediaDialog(QDialog):
                 self.core.popup(msg, parent=self)
                 return
 
+            self.plugin.readMediaSelection = (
+                self.projectPath, dict(self.w_browser.getCurrentData())
+            )
             self.mediaSelected.emit(data)
 
         self.close()
 
 
 class MediaVersionsDialog(QDialog):
-    """Non-modal dialog for managing media versions in Read nodes"""
+    """Non-modal dialog for managing media and product versions in file-backed nodes."""
     
-    def __init__(self, plugin: Any, useSelectedReadNodes: bool = False) -> None:
+    def __init__(self, plugin: Any, useSelectedReadNodes: bool = True) -> None:
         """Initialize media versions management dialog.
         
         Args:
             plugin: The Nuke plugin instance
-            useSelectedReadNodes: Use selected Read nodes when available
+            useSelectedReadNodes: Use selected supported nodes when available
         """
         super(MediaVersionsDialog, self).__init__()
         self.plugin = plugin
@@ -5569,7 +5878,7 @@ class MediaVersionsDialog(QDialog):
         self.groupByShot = False
         self.nodeItems = []
         self.shotContextPlaceholderText = "Switch Shot..."
-        self.noReadNodeSelectedPlaceholderText = "No Read Node Selected"
+        self.noReadNodeSelectedPlaceholderText = "No Node Selected"
         self.shotContextComboPopulated = False
         self.shotContextComboShots = []
         self.syncingShotContextCombo = False
@@ -5597,17 +5906,25 @@ class MediaVersionsDialog(QDialog):
         # Toolbar
         toolbar = QHBoxLayout()
         self.btn_refresh = QPushButton("Refresh")
-        self.btn_refresh.setToolTip("Refresh the list of Read nodes")
+        self.btn_refresh.setToolTip("Refresh Read, DeepRead, ReadGeo and Camera nodes")
         toolbar.addWidget(self.btn_refresh)
 
         self.l_shotContext = QLabel("Shot:")
         toolbar.addWidget(self.l_shotContext)
         self.cb_shotContext = QComboBox()
         self.cb_shotContext.setMinimumWidth(180)
-        self.cb_shotContext.setToolTip("Switch managed Read nodes to another shot")
+        self.cb_shotContext.setToolTip("Switch managed media and product nodes to another shot")
         self.cb_shotContext.addItem(self.noReadNodeSelectedPlaceholderText, None)
         toolbar.addWidget(self.cb_shotContext)
         toolbar.addStretch()
+
+        self.chb_selectedReadNodes = QCheckBox("Show only selected Read nodes")
+        self.chb_selectedReadNodes.setToolTip(
+            "Show selected Read, DeepRead, ReadGeo and Camera nodes only. "
+            "If none are selected, show all supported nodes."
+        )
+        self.chb_selectedReadNodes.setChecked(self.useSelectedReadNodes)
+        toolbar.addWidget(self.chb_selectedReadNodes)
         
         layout.addLayout(toolbar)
         
@@ -5647,10 +5964,17 @@ class MediaVersionsDialog(QDialog):
     def connectEvents(self) -> None:
         """Connect UI events to handler methods."""
         self.btn_refresh.clicked.connect(self.refreshNodes)
+        self.chb_selectedReadNodes.toggled.connect(self.onSelectedReadNodesToggled)
         self.cb_shotContext.activated.connect(self.onShotContextChanged)
         self.tree.customContextMenuRequested.connect(self.showContextMenu)
         self.tree.itemSelectionChanged.connect(self.onSelectionChanged)
         self.tree.itemDoubleClicked.connect(self.onItemDoubleClicked)
+
+    @err_catcher(name=__name__)
+    def onSelectedReadNodesToggled(self, checked: bool) -> None:
+        """Refresh the list when the node-selection filter changes."""
+        self.useSelectedReadNodes = checked
+        self.refreshNodes()
 
     @err_catcher(name=__name__)
     def showEvent(self, event: Any) -> None:
@@ -5717,7 +6041,7 @@ class MediaVersionsDialog(QDialog):
 
     @err_catcher(name=__name__)
     def getOutdatedMedia(self) -> List[Any]:
-        """Get list of Read nodes with update available status.
+        """Get list of media and product nodes with update available status.
         
         Returns:
             List of tree widget items with 'update available' status
@@ -5731,8 +6055,21 @@ class MediaVersionsDialog(QDialog):
         return items
 
     @err_catcher(name=__name__)
+    def getNodeFileKnob(self, node: Any) -> Optional[Any]:
+        """Return the source file knob for supported media and product nodes."""
+        nodeClass = node.Class()
+        if nodeClass.startswith("Camera"):
+            knob = node.knob("file_link")
+            return knob if knob is not None else node.knob("file")
+
+        if nodeClass in ("Read", "DeepRead") or nodeClass.startswith("ReadGeo"):
+            return node.knob("file")
+
+        return None
+
+    @err_catcher(name=__name__)
     def refreshNodes(self) -> None:
-        """Scan all Read nodes and populate the tree widget."""
+        """Scan supported file-backed nodes and populate the tree widget."""
         selectedNodeNames = self.getSelectedNodeNames()
         wasSuspended = self.suspendNukeSelectionSync
         self.suspendNukeSelectionSync = True
@@ -5742,14 +6079,13 @@ class MediaVersionsDialog(QDialog):
         finally:
             self.suspendNukeSelectionSync = wasSuspended
         
-        # Get all Read nodes in the script
-        allReadNodes = [node for node in nuke.allNodes(recurseGroups=True) if node.Class() in ["Read", "DeepRead"]]
+        allReadNodes = [node for node in nuke.allNodes(recurseGroups=True) if self.getNodeFileKnob(node) is not None]
         usingSelectedReadNodes = False
         if self.readNodesForRefreshOverride is not None:
             readNodes = []
             for node in self.readNodesForRefreshOverride:
                 try:
-                    if node.Class() in ["Read", "DeepRead"]:
+                    if self.getNodeFileKnob(node) is not None:
                         readNodes.append(node)
                 except Exception:
                     pass
@@ -5766,7 +6102,7 @@ class MediaVersionsDialog(QDialog):
                 usingSelectedReadNodes = True
         
         if not allReadNodes:
-            self.statusLabel.setText("No Read nodes found in script")
+            self.statusLabel.setText("No supported file-backed nodes found in script")
             self.syncShotContextComboToSelection()
             return
             
@@ -5794,9 +6130,9 @@ class MediaVersionsDialog(QDialog):
 
         self.nodeItems = items
         if usingSelectedReadNodes:
-            self.statusLabel.setText(f"Found {len(items)} selected managed Read nodes")
+            self.statusLabel.setText(f"Found {len(items)} selected managed nodes")
         else:
-            self.statusLabel.setText(f"Found {len(items)} managed Read nodes")
+            self.statusLabel.setText(f"Found {len(items)} managed nodes")
 
         self.tree.expandAll()
         self.tree.resizeColumnToContents(0)
@@ -5854,15 +6190,15 @@ class MediaVersionsDialog(QDialog):
 
     @err_catcher(name=__name__)
     def createTreeItem(self, node: Any) -> Optional[Any]:
-        """Create a tree widget item for a Read node.
+        """Create a tree widget item for a media or product node.
         
         Args:
-            node: The Read or DeepRead node
+            node: A supported file-backed node
             
         Returns:
             QTreeWidgetItem with node information, or None on error
         """
-        filepath = node.knob("file").value() or ""
+        filepath = self.getNodeFileKnob(node).value() or ""
         entityName = ""
         identifier = ""
         version = ""
@@ -5904,16 +6240,25 @@ class MediaVersionsDialog(QDialog):
 
     @err_catcher(name=__name__)
     def getContextFromFilepath(self, filepath: str) -> Dict[str, Any]:
-        """Extract Prism context from a file path.
+        """Extract Prism media or product context from a file path.
         
         Parses file path to extract entity, identifier, version, and other metadata.
         
         Args:
-            filepath: Path to the media file
+            filepath: Path to the media or product file
             
         Returns:
             Dictionary with context data (entity, identifier, version, etc.)
         """
+        if not filepath:
+            return {}
+
+        productData = self.core.paths.getCachePathData(filepath)
+        if productData and productData.get("product"):
+            productData = productData.copy()
+            productData["identifier"] = productData["product"]
+            return productData
+
         mediaType = self.core.mediaProducts.getMediaTypeFromPath(filepath) or "2drenders"
         pathData = self.core.paths.getRenderProductData(filepath, mediaType=mediaType)
         if pathData and not pathData.get("identifier"):
@@ -5995,13 +6340,13 @@ class MediaVersionsDialog(QDialog):
         """Create version combo box widget for tree item.
         
         Populates combo box with available versions and sets current selection.
-        Connects version change signal to update Read node.
+        Connects version change signal to update the file-backed node.
         
         Args:
             item: The tree widget item to add combo box to
         """
         node = item.data(0, Qt.UserRole)["node"]
-        filepath = node.knob("file").value() or ""
+        filepath = self.getNodeFileKnob(node).value() or ""
         filepath = self.plugin.expandEnvVarsInFilepath(filepath)
         combo = QComboBox()
         
@@ -6013,10 +6358,11 @@ class MediaVersionsDialog(QDialog):
             
             # Set current version
             try:
-                mediaType = self.core.mediaProducts.getMediaTypeFromPath(filepath) or "2drenders"
-                pathData = self.core.paths.getRenderProductData(filepath, mediaType=mediaType)
+                pathData = self.getContextFromFilepath(filepath)
                 currentVersion = pathData.get("version", "")
-                if currentVersion and currentVersion in versions:
+                if currentVersion:
+                    if currentVersion not in versions:
+                        combo.addItem(currentVersion)
                     combo.setCurrentText(currentVersion)
             except:
                 pass
@@ -6034,18 +6380,32 @@ class MediaVersionsDialog(QDialog):
 
     @err_catcher(name=__name__)
     def getAvailableVersions(self, filepath: str) -> List[str]:
-        """Get available versions for a media file.
+        """Get available media or product versions for a file.
+
+        Empty paths and unresolved media identifiers do not trigger version searches.
         
         Args:
             filepath: Path to the media file
             
         Returns:
-            List of version strings sorted in descending order (latest first)
+            List of version strings with master first, then numbered versions descending
         """
-        mediaType = self.core.mediaProducts.getMediaTypeFromPath(filepath) or "2drenders"
-        pathData = self.core.paths.getRenderProductData(filepath, mediaType=mediaType)
+        pathData = self.getContextFromFilepath(filepath)
         if not pathData:
             return []
+
+        if pathData.get("product"):
+            versions = self.core.products.getVersionsFromProduct(pathData, pathData["product"])
+            return sorted({
+                v["version"] for v in versions
+                if v.get("wedge") == pathData.get("wedge")
+            }, key=lambda version: (version == "master", version), reverse=True)
+
+        if not pathData.get("identifier"):
+            logger.debug("Skipping version lookup for media without an identifier: %s", filepath)
+            return []
+
+        mediaType = self.core.mediaProducts.getMediaTypeFromPath(filepath) or "2drenders"
             
         # Create context for version lookup
         ctx = {
@@ -6063,8 +6423,7 @@ class MediaVersionsDialog(QDialog):
         versions = self.core.mediaProducts.getVersionsFromContext(ctx)
         versionNames = [v["version"] for v in versions]
         
-        # Sort versions (latest first)
-        return sorted(versionNames, reverse=True)
+        return sorted(versionNames, key=lambda version: (version == "master", version), reverse=True)
 
     @err_catcher(name=__name__)
     def syncShotContextComboToSelection(self) -> None:
@@ -6111,16 +6470,16 @@ class MediaVersionsDialog(QDialog):
 
     @err_catcher(name=__name__)
     def getShotContextFromReadNode(self, node: Any) -> Optional[Dict[str, Any]]:
-        """Get shot media context from a Read node file path."""
-        filepath = node.knob("file").value() or ""
+        """Get shot context from a managed node's file path."""
+        filepath = self.getNodeFileKnob(node).value() or ""
         if not filepath:
             return None
 
         filepath = self.plugin.expandEnvVarsInFilepath(filepath)
-        mediaType = self.core.mediaProducts.getMediaTypeFromPath(filepath) or "2drenders"
-        pathData = self.core.paths.getMediaProductData(filepath, mediaType=mediaType)
-        if not pathData:
-            pathData = self.getContextFromFilepath(filepath)
+        pathData = self.getContextFromFilepath(filepath)
+        if not pathData.get("product"):
+            mediaType = self.core.mediaProducts.getMediaTypeFromPath(filepath) or "2drenders"
+            pathData = self.core.paths.getMediaProductData(filepath, mediaType=mediaType) or pathData
 
         if not pathData or pathData.get("type") != "shot":
             return None
@@ -6144,17 +6503,17 @@ class MediaVersionsDialog(QDialog):
             return
 
         targetShotName = self.core.entities.getShotName(targetShot) or self.cb_shotContext.itemText(index)
-        self.statusLabel.setText("Switching managed Read nodes to %s..." % targetShotName)
+        self.statusLabel.setText("Switching managed nodes to %s..." % targetShotName)
 
         selectedReadNodes = self.getSelectedReadNodesFromTree()
         nodesToSwitch = selectedReadNodes or self.getVisibleReadNodes()
         if not nodesToSwitch:
-            self.statusLabel.setText("No managed Read nodes selected")
+            self.statusLabel.setText("No managed nodes selected")
             return
 
         if selectedReadNodes:
             self.statusLabel.setText(
-                "Switching %s selected Read node(s) to %s..." % (len(selectedReadNodes), targetShotName)
+                "Switching %s selected node(s) to %s..." % (len(selectedReadNodes), targetShotName)
             )
 
         visibleReadNodes = []
@@ -6188,7 +6547,7 @@ class MediaVersionsDialog(QDialog):
             self.suspendNukeSelectionSync = False
 
         self.statusLabel.setText(
-            "Switched %s Read nodes to %s, %s missing, %s skipped"
+            "Switched %s nodes to %s, %s missing, %s skipped"
             % (updatedCount, targetShotName, missingCount, skippedCount)
         )
         self.syncShotContextComboToSelection()
@@ -6251,7 +6610,7 @@ class MediaVersionsDialog(QDialog):
 
     @err_catcher(name=__name__)
     def switchManagedReadNodesToShot(self, targetShot: Dict[str, Any], readNodes: Optional[List[Any]] = None) -> Tuple[int, int, int]:
-        """Rewrite visible managed Read node paths to matching media in target shot."""
+        """Rewrite managed node paths to matching media or products in the target shot."""
         updatedCount = 0
         missingCount = 0
         skippedCount = 0
@@ -6283,18 +6642,22 @@ class MediaVersionsDialog(QDialog):
             except Exception:
                 pass
 
-            if not node or not node.knob("file"):
+            fileKnob = self.getNodeFileKnob(node) if node else None
+            if fileKnob is None:
                 skippedCount += 1
                 continue
 
-            currentPath = node.knob("file").value() or ""
+            currentPath = fileKnob.value() or ""
             if not currentPath:
                 skippedCount += 1
                 continue
 
             currentPath = self.plugin.expandEnvVarsInFilepath(currentPath)
             mediaType = self.core.mediaProducts.getMediaTypeFromPath(currentPath) or "2drenders"
-            pathData = self.core.paths.getMediaProductData(currentPath, mediaType=mediaType)
+            pathData = self.getContextFromFilepath(currentPath)
+            if not pathData.get("product"):
+                pathData = self.core.paths.getMediaProductData(currentPath, mediaType=mediaType) or pathData
+
             if not pathData:
                 pathData = data.get("context") or self.getContextFromFilepath(currentPath)
 
@@ -6315,9 +6678,9 @@ class MediaVersionsDialog(QDialog):
             targetContext["mediaType"] = mediaType
 
             newPath = self.resolvePathForTargetShot(targetContext, pathData, mediaType)
-            logger.debug(f"Switching Read node {node.fullName()} from {currentPath} to {newPath} for shot {targetShotName}")
+            logger.debug(f"Switching node {node.fullName()} from {currentPath} to {newPath} for shot {targetShotName}")
             if newPath:
-                node.knob("file").fromUserText(newPath)
+                fileKnob.fromUserText(newPath)
                 updatedCount += 1
                 continue
 
@@ -6327,7 +6690,20 @@ class MediaVersionsDialog(QDialog):
 
     @err_catcher(name=__name__)
     def resolvePathForTargetShot(self, targetContext: Dict[str, Any], sourceContext: Dict[str, Any], mediaType: str) -> Optional[str]:
-        """Resolve latest matching target-shot media and format it for a Nuke Read knob."""
+        """Resolve latest matching target-shot media or product for a file knob."""
+        if sourceContext.get("product"):
+            newPath = self.core.products.getVersionpathFromProductVersion(
+                sourceContext["product"], "latest", entity=targetContext,
+                wedge=sourceContext.get("wedge"),
+            )
+            if not newPath:
+                return None
+
+            if self.core.getConfig("nuke", "useRelativePaths", dft=False, config="user"):
+                newPath = self.plugin.makePathRelative(newPath)
+
+            return newPath
+
         version = self.core.mediaProducts.getVersion(
             targetContext,
             targetContext["identifier"],
@@ -6366,29 +6742,49 @@ class MediaVersionsDialog(QDialog):
     def onVersionChanged(self, node: Any, version: str) -> bool:
         """Handle version change in combo box.
         
-        Updates the Read node's file path to the selected version.
+        Updates the media or product node's file path to the selected version.
         
         Args:
-            node: The Read node to update
+            node: The file-backed node to update
             version: Version string selected from combo box
             
         Returns:
             True if successful, False otherwise
         """
         # Get current filepath
-        currentPath = node.knob("file").value()
+        fileKnob = self.getNodeFileKnob(node)
+        currentPath = fileKnob.value()
         currentPath = self.plugin.expandEnvVarsInFilepath(currentPath)
-        
-        # Get path data
-        mediaType = self.core.mediaProducts.getMediaTypeFromPath(currentPath) or "2drenders"
-        pathData = self.core.paths.getRenderProductData(currentPath, mediaType=mediaType)
-        if not pathData:
-            return
 
-        version = self.core.mediaProducts.getVersion(pathData, pathData["identifier"], mediaType=mediaType, version=version)
-        if not version:
+        pathData = self.getContextFromFilepath(currentPath)
+        if pathData.get("product"):
+            newPath = self.core.products.getVersionpathFromProductVersion(
+                pathData["product"], version, entity=pathData,
+                wedge=pathData.get("wedge"),
+            )
+            if not newPath:
+                self.core.popup(f"File for version {version} not found.")
+                self.refreshSingleItem(node)
+                return False
+
+            if self.core.getConfig("nuke", "useRelativePaths", dft=False, config="user"):
+                newPath = self.plugin.makePathRelative(newPath)
+
+            fileKnob.fromUserText(newPath)
+            self.refreshSingleItem(node)
+            return True
+        
+        mediaType = self.core.mediaProducts.getMediaTypeFromPath(currentPath) or "2drenders"
+        if not pathData.get("identifier"):
+            self.core.popup(f"Cannot determine the media identifier for:\n{currentPath}")
+            self.refreshSingleItem(node)
+            return False
+
+        versionData = self.core.mediaProducts.getVersion(pathData, pathData["identifier"], mediaType=mediaType, version=version)
+        if not versionData:
             self.core.popup(f"Version {version} not found.")
-            return
+            self.refreshSingleItem(node)
+            return False
     
         aovs = self.core.mediaProducts.getAOVsFromVersion(pathData)
         if aovs:
@@ -6397,10 +6793,12 @@ class MediaVersionsDialog(QDialog):
         else:
             aov = None
 
-        newPath = self.core.mediaProducts.getFileFromVersion(version, aov=aov, findExisting=True)
+        newPath = self.core.mediaProducts.getFileFromVersion(versionData, aov=aov, findExisting=True)
         if not newPath:
-            self.core.popup(f"File for version {version} not found.")
-            return
+            logger.warning(f"No file found for version {versionData}.")
+            self.core.popup(f"No file found for version {versionData.get('version', '-')}. Check the log for details.")
+            self.refreshSingleItem(node)
+            return False
         
         # Update the Read node
         useRel = self.core.getConfig("nuke", "useRelativePaths", dft=False, config="user")
@@ -6414,7 +6812,7 @@ class MediaVersionsDialog(QDialog):
             if start and end and start != "?" and end != "?":
                 newPath += f" {start}-{end}"
         
-        node.knob("file").fromUserText(newPath)
+        fileKnob.fromUserText(newPath)
         
         # Refresh the item
         self.refreshSingleItem(node)
@@ -6424,17 +6822,17 @@ class MediaVersionsDialog(QDialog):
     def refreshSingleItem(self, node: Any) -> None:
         """Refresh a single tree item.
         
-        Updates filepath, version, and status for the specified node's tree item.
+        Updates filepath, version, dropdown, and status from the node's current path,
+        including after a canceled version change.
         
         Args:
             node: The Read node whose tree item should be refreshed
         """
         # Find the item for this node
-        for i in range(self.tree.topLevelItemCount()):
-            item = self.tree.topLevelItem(i)
+        for item in self.nodeItems:
             if item.data(0, Qt.UserRole)["node"] == node:
                 # Update filepath and version info
-                filepath = node.knob("file").value()
+                filepath = self.getNodeFileKnob(node).value()
                 filepath = self.plugin.expandEnvVarsInFilepath(filepath)
                 item.setText(5, filepath)  # Filepath column is now index 5
                 
@@ -6452,7 +6850,8 @@ class MediaVersionsDialog(QDialog):
                         
                 except Exception as e:
                     logger.warning(f"Failed to refresh item for node {node.name()}: {str(e)}")
-                    
+
+                self.createVersionComboBox(item)
                 break
     
     @err_catcher(name=__name__)
@@ -6495,8 +6894,7 @@ class MediaVersionsDialog(QDialog):
         menu = QMenu()
         
         # Check if any items are selected
-        selectedItems = self.tree.selectedItems()
-        if selectedItems:
+        if self.getSelectedReadNodesFromTree():
             # Update to latest action
             updateAction = menu.addAction("Update to Latest")
             updateAction.triggered.connect(self.updateSelectedToLatest)
@@ -6522,7 +6920,7 @@ class MediaVersionsDialog(QDialog):
     def updateSelectedToLatest(self) -> None:
         """Update all selected nodes to their latest versions.
         
-        Iterates through selected tree items and updates their Read nodes
+        Iterates through selected tree items and updates their file-backed nodes
         to the latest available version.
         """
         selectedItems = self.tree.selectedItems()
@@ -6533,13 +6931,15 @@ class MediaVersionsDialog(QDialog):
         failedCount = 0
         
         for item in selectedItems:
+            node = None
             try:
-                node = item.data(0, Qt.UserRole)["node"]
+                data = item.data(0, Qt.UserRole) or {}
+                node = data.get("node")
                 if not node or not hasattr(node, 'knob'):
                     continue
                 
                 # Get current filepath
-                currentPath = node.knob("file").value()
+                currentPath = self.getNodeFileKnob(node).value()
                 if not currentPath:
                     continue
                     

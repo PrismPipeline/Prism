@@ -1074,10 +1074,27 @@ class Prism_Maya_Functions(object):
             cmds.file(rename=filepath)
         except Exception as e:
             tb = traceback.format_exc()
-            currentScene = self.core.getCurrentFileName(origin)
-            msg = "Failed to rename file to %s: %s\n%s\nCurrent scene: %s\nDetails: %s" % (filepath, str(e), tb, currentScene, details)
-            self.core.writeErrorLog(msg)
-            return False
+            parentFolder = os.path.dirname(filepath)
+            if parentFolder and not os.path.exists(parentFolder):
+                try:
+                    os.makedirs(parentFolder, exist_ok=True)
+                except OSError as folderError:
+                    self.core.popup("Could not create the folder to save the scene:\n\n%s\n\n%s" % (parentFolder, folderError))
+                    return False
+
+                try:
+                    cmds.file(rename=filepath)
+                except Exception as retryError:
+                    e = retryError
+                    tb = traceback.format_exc()
+                else:
+                    e = None
+
+            if e is not None:
+                currentScene = self.core.getCurrentFileName(origin)
+                msg = "Failed to rename file to %s: %s\n%s\nCurrent scene: %s\nDetails: %s\nPrism core: %s\nMaya plugin: %s" % (filepath, str(e), tb, currentScene, details, self.core.version, self.plugin.version)
+                self.core.writeErrorLog(msg)
+                return False
 
         try:
             result = cmds.file(save=True, type=sType)
@@ -2120,6 +2137,7 @@ class Prism_Maya_Functions(object):
         
         Handles export of selected objects or whole scene to ABC, FBX, OBJ, MA, MB, ATOM formats.
         Supports animation ranges, selection sets, and whole scene export.
+        Selected FBX exports resolve current DAG paths from the export set.
         
         Args:
             origin: Export state instance
@@ -2156,6 +2174,11 @@ class Prism_Maya_Functions(object):
             validNodes = [node for node in (cmds.listConnections(setName) or []) if node not in invalidNodes]
             cmds.select(validNodes, noExpand=True)
             expNodes = origin.nodes
+            if expType == ".fbx" and not origin.chb_wholeScene.isChecked():
+                members = cmds.sets(setName, query=True) or []
+                expNodes = cmds.ls(members, long=True) if members else []
+                if not expNodes:
+                    return 'Canceled: The export selection set "%s" is empty. Add objects before exporting.' % setName
         else:
             cmds.select(nodes)
             logger.info("Exporting nodes: %s" % nodes)
@@ -3748,6 +3771,8 @@ tabLayout -e -sti %s $tabLayout;"""
             origin: Render state instance
             outputName: Output file path
             rSettings: Render settings dict
+
+        Arnold's generic command failures stop rendering with a diagnostic warning.
         """
         curRenderer = cmds.getAttr("defaultRenderGlobals.currentRenderer")
 
@@ -3854,7 +3879,14 @@ tabLayout -e -sti %s $tabLayout;"""
                         else:
                             cmds.arnoldRender(seq="")
                     except RuntimeError as e:
-                        if "[mtoa] Render aborted" in str(e):
+                        if str(e) == "Maya command error":
+                            msg = "Arnold rendering failed or was canceled.\n\nCamera: %s\nFrames: %s - %s\nOutput: %s\n\nError: %s\n\nCheck Maya's Script Editor and Arnold log for the underlying error." % (
+                                rndCam, frameChunk[0], frameChunk[1], outputName, e,
+                            )
+                            logger.warning(msg)
+                            self.core.popup(msg)
+                            return "Execute Canceled: Arnold render failed or was canceled (check Maya's Script Editor and Arnold log)"
+                        elif "[mtoa] Render aborted" in str(e):
                             logger.debug("Arnold render aborted by user")
                         else:
                             raise
@@ -4619,11 +4651,14 @@ print( "READY FOR INPUT\\n" )
             doImport: Perform import
             update: Update existing import
             impFileName: File to import
-            settings: Optional import settings
+            settings: Optional import settings; omitted settings use default values
             
         Returns:
             Import result data
         """
+        if settings is None:
+            settings = {}
+
         if not os.path.exists(impFileName):
             msg = "File doesn't exist:\n\n%s" % impFileName
             self.core.popup(msg)
@@ -4944,7 +4979,7 @@ print( "READY FOR INPUT\\n" )
                             return reportImportError("Failed to load reference", e)
 
                         self.deleteNodes(origin, [origin.setName])
-                        if oldNs == (":" + oldf):
+                        if oldNs == (":" + oldf) and not (settings or {}).get("preserveReferenceNamespace"):
                             newNs = fileName[0].replace("-", "_")
                             cmds.file(impFileName, e=True, namespace=newNs)
 
@@ -6533,14 +6568,6 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
             step: Step settings dict.
             context: Current scene building context dict with entity, department, task info.
         """
-        entityData = self.core.entities._getSceneBuildingShotcamContext(context)
-        if not entityData:
-            return
-
-        sm = self.core.getStateManager()
-        if not sm:
-            return
-
         settings = {}
         for setting in step.get("settings") or []:
             name = setting.get("name")
@@ -6552,13 +6579,7 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
             elif name == "lockShotcam":
                 settings["lockObjects"] = value
 
-        _, shotcamStateUi = self.core.entities._getSceneBuildingShotcamState(sm)
-        if shotcamStateUi:
-            if self.core.entities._isSceneBuildingShotcamStateOutdated(shotcamStateUi):
-                shotcamStateUi.importLatest(selectedStates=False)
-            return
-
-        sm.importShotCam(shot=entityData, quiet=True, settings=settings)
+        self.core.entities.buildSceneImportShotcam(step, context, settings=settings)
 
     @err_catcher(name=__name__)
     def buildSceneImportProducts(self, step: Dict[str, Any], context: Dict[str, Any]) -> None:
@@ -6671,48 +6692,16 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
         return ("shot", episode, sequence, shot, product)
 
     @err_catcher(name=__name__)
-    def _isApplyAbcStateOutdated(self, stateUi: Any) -> bool:
-        if not stateUi or not hasattr(stateUi, "checkLatestVersion"):
+    def _isApplyAbcStateOutdated(self, stateUi: Any, targetPath: str) -> bool:
+        if not stateUi or not callable(getattr(stateUi, "getImportPath", None)):
             return False
 
-        try:
-            curVersion, latestVersion = stateUi.checkLatestVersion()
-        except Exception:
-            return False
-
-        curVersion = curVersion or {}
-        latestVersion = latestVersion or {}
-
-        latestPath = latestVersion.get("path")
-        latestName = latestVersion.get("version")
-        if not latestPath and not latestName:
-            return False
-
-        curPath = curVersion.get("path")
-        curName = curVersion.get("version")
-        if not curPath and not curName:
-            return True
-
-        formatter = getattr(self.core.entities, "_formatSceneBuildingProductVersion", None)
-        curLabel = curName or ""
-        latestLabel = latestName or ""
-        if callable(formatter):
-            curLabel = formatter(curLabel, curPath or "")
-            latestLabel = formatter(latestLabel, latestPath or "")
-
-        if curLabel and latestLabel:
-            return curLabel != latestLabel
-
-        if curName != latestName:
-            return True
-
-        if curPath and latestPath and os.path.normpath(curPath) != os.path.normpath(latestPath):
-            return True
-
-        return False
+        currentPath = stateUi.getImportPath() or ""
+        return os.path.normcase(os.path.normpath(currentPath)) != os.path.normcase(os.path.normpath(targetPath))
 
     @err_catcher(name=__name__)
     def _getApplyAbcCachesDesiredEntries(self, step: Dict[str, Any], context: Dict[str, Any]) -> List[Dict[str, Any]]:
+        step["_sceneBuildingMessages"] = []
         settings = {
             (setting.get("name") or "").lower(): setting.get("value")
             for setting in step.get("settings") or []
@@ -6732,7 +6721,7 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
         entries = []
         seenCachePaths = set()
         for product in products:
-            cachePath = self.core.products.getLatestVersionpathFromProduct(product.get("product"), entity=product)
+            cachePath = self.core.entities.getSceneBuildingProductPath(step, product)
             if not cachePath or not cachePath.endswith(".abc"):
                 continue
 
@@ -6747,10 +6736,7 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
                 continue
 
             sourceProduct = assetProducts[0]
-            sourcePath = self.core.products.getLatestVersionpathFromProduct(
-                sourceProduct.get("product"),
-                entity=sourceProduct,
-            )
+            sourcePath = self.core.entities.getSceneBuildingProductPath(step, sourceProduct)
             if not sourcePath:
                 continue
 
@@ -6780,7 +6766,7 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
         if not desiredEntries:
             return {
                 "action": "no change",
-                "summary": self.core.tr("No Alembic cache products found."),
+                "summary": "\n".join(step.get("_sceneBuildingMessages") or [self.core.tr("No Alembic cache products found.")]),
             }
 
         newScenePreview = context.get("_sceneBuildingNewScene")
@@ -6842,7 +6828,7 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
             if not sourceState:
                 missingSource.append(sourcePath)
                 hasIssue = True
-            elif self._isApplyAbcStateOutdated(sourceState.get("state_ui")):
+            elif self._isApplyAbcStateOutdated(sourceState.get("state_ui"), sourcePath):
                 outdatedStates.append(sourceState.get("path") or sourcePath)
                 hasIssue = True
 
@@ -6855,7 +6841,7 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
                     unappliedCache.append(cacheState.get("path") or cachePath)
                     hasIssue = True
 
-                if self._isApplyAbcStateOutdated(cacheState.get("state_ui")):
+                if self._isApplyAbcStateOutdated(cacheState.get("state_ui"), cachePath):
                     outdatedStates.append(cacheState.get("path") or cachePath)
                     hasIssue = True
 
@@ -6885,7 +6871,10 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
             summary = ""
             action = "no change"
 
-        issueLines = []
+        messages = step.get("_sceneBuildingMessages") or []
+        if messages:
+            summary = "\n".join(([summary] if summary else []) + messages)
+        issueLines = list(messages)
         for path in missingSource:
             issueLines.append(self.core.tr("Missing source state: %s") % path)
         for path in missingCache:
@@ -7043,19 +7032,9 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
             quiet: Suppress messages
         """
         logger.debug("applying abc caches...")
-        settings = {
-            (setting.get("name") or "").lower(): setting.get("value")
-            for setting in step.get("settings") or []
-        }
-        tags = [
-            tag.strip()
-            for tag in (settings.get("animatedtags") or "animated").split(",")
-            if tag.strip()
-        ]
-        products = self.core.products.getProductsByTags(entity, tags)
-        productsToImport = products
-        if not productsToImport:
-            msg = "No products to import.\n(checking for tags: \"%s\")" % "\", \"".join(tags)
+        desiredEntries = self._getApplyAbcCachesDesiredEntries(step, entity)
+        if not desiredEntries:
+            msg = "\n".join(step.get("_sceneBuildingMessages") or ["No Alembic cache products to import."])
             logger.debug(msg)
             if not quiet:
                 self.core.popup(msg)
@@ -7064,40 +7043,9 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
 
         importedProducts = []
         sm = self.core.getStateManager()
-        for product in productsToImport:
-            productPath = self.core.products.getLatestVersionpathFromProduct(product["product"], entity=product)
-            if not productPath:
-                logger.debug("can't get file of abc product: %s" % product)
-                continue
-
-            if not productPath.endswith(".abc"):
-                logger.debug("abc product is not in .abc format: %s" % productPath)
-                continue
-
-            productData = self.core.paths.getCachePathData(productPath)
-            assetName = productData.get("source_asset_path")
-            if not assetName:
-                logger.debug("can't get source asset from product: %s" % productData)
-                continue
-
-            asset = {"type": "asset", "asset_path": assetName}
-            surfTags = [
-                tag.strip()
-                for tag in (settings.get("statictags") or "static").split(",")
-                if tag.strip()
-            ]
-            assetProducts = self.core.products.getProductsByTags(asset, surfTags)
-            if not assetProducts:
-                logger.debug("can't get product of source asset: %s, tags: %s" % (asset, surfTags))
-                continue
-
-            assetProduct = assetProducts[0]
-            assetProductPath = self.core.products.getLatestVersionpathFromProduct(assetProduct["product"], entity=assetProduct)
-            if not assetProductPath:
-                logger.debug("can't get file of source asset product: %s" % assetProduct)
-                continue
-
-            state = sm.importFile(assetProductPath, settings={"quiet": True})
+        for desired in desiredEntries:
+            productPath = desired["cache_path"]
+            state = sm.importFile(desired["source_path"], settings={"quiet": True})
             settings = {
                 "showGui": False,
                 "mode": "applyCache",
@@ -7111,7 +7059,7 @@ Show only polygon objects, plugin shapes, gpu caches and image planes in viewpor
             importedProducts.append(productPath)
 
         if not importedProducts:
-            logger.debug("no products imported: %s" % productsToImport)
+            logger.debug("no products imported: %s" % desiredEntries)
 
     @err_catcher(name=__name__)
     def sm_createRenderPressed(self, origin: Any) -> None:
@@ -8120,7 +8068,7 @@ class ExporterDlg(QDialog):
         
         Args:
             origin: Parent instance
-            state: Export state
+            state: Export state whose State Manager owns this dialog's operations
         """
         super(ExporterDlg, self).__init__()
         self.origin = origin
@@ -8128,9 +8076,10 @@ class ExporterDlg(QDialog):
         self.core = self.plugin.core
         self.core.parentWindow(self)
         self.state = state
+        self.sm = state.ui.stateManager
         self.showSm = False
-        if self.core.sm.isVisible():
-            self.core.sm.setHidden(True)
+        if self.sm.isVisible():
+            self.sm.setHidden(True)
             self.showSm = True
 
         self.setupUi()
@@ -8168,16 +8117,23 @@ class ExporterDlg(QDialog):
     def closeEvent(self, event: Any) -> None:
         """Handle dialog close.
         
+        Return borrowed state settings to the State Manager before destruction.
+
         Args:
             event: Close event
         """
-        if self.core.sm:
-            curItem = self.core.sm.getCurrentItem(self.core.sm.activeList)
+        if self.state and self.state.ui.parentWidget() == self:
+            self.state.ui.hide()
+            self.state.ui.setParent(self.sm)
+
+        if self.sm:
+            curItem = self.sm.getCurrentItem(self.sm.activeList)
             if self.state and curItem and id(self.state) == id(curItem):
-                self.core.sm.showState()
+                self.sm.showState()
+                self.state.ui.show()
 
             if self.showSm:
-                self.core.sm.setHidden(False)
+                self.sm.setHidden(False)
 
         event.accept()
 
@@ -8190,7 +8146,7 @@ class ExporterDlg(QDialog):
         """
         self.hide()
 
-        sm = self.core.getStateManager()
+        sm = self.sm
         sanityChecks = True
         version = None
         saveScene = None
@@ -8230,7 +8186,7 @@ class PlayblastDlg(QDialog):
         
         Args:
             origin: Parent instance
-            state: Playblast state
+            state: Playblast state whose State Manager owns this dialog's operations
         """
         super(PlayblastDlg, self).__init__()
         self.origin = origin
@@ -8238,9 +8194,10 @@ class PlayblastDlg(QDialog):
         self.core = self.plugin.core
         self.core.parentWindow(self)
         self.state = state
+        self.sm = state.ui.stateManager
         self.showSm = False
-        if self.core.sm.isVisible():
-            self.core.sm.setHidden(True)
+        if self.sm.isVisible():
+            self.sm.setHidden(True)
             self.showSm = True
 
         self.setupUi()
@@ -8276,18 +8233,23 @@ class PlayblastDlg(QDialog):
     def closeEvent(self, event: Any) -> None:
         """Handle dialog close event.
         
-        Restores State Manager visibility and shows current state.
+        Returns borrowed settings and restores the State Manager's current state.
         
         Args:
             event: Qt close event
         """
-        if self.core.sm:
-            curItem = self.core.sm.getCurrentItem(self.core.sm.activeList)
+        if self.state and self.state.ui.parentWidget() == self:
+            self.state.ui.hide()
+            self.state.ui.setParent(self.sm)
+
+        if self.sm:
+            curItem = self.sm.getCurrentItem(self.sm.activeList)
             if self.state and curItem and id(self.state) == id(curItem):
-                self.core.sm.showState()
+                self.sm.showState()
+                self.state.ui.show()
 
             if self.showSm:
-                self.core.sm.setHidden(False)
+                self.sm.setHidden(False)
 
         event.accept()
 
@@ -8300,7 +8262,7 @@ class PlayblastDlg(QDialog):
         """
         self.hide()
 
-        sm = self.core.getStateManager()
+        sm = self.sm
         sanityChecks = True
         version = None
         saveScene = None
@@ -8340,7 +8302,7 @@ class RenderDlg(QDialog):
         
         Args:
             origin: Parent instance
-            state: Render state
+            state: Render state whose State Manager owns this dialog's operations
         """
         super(RenderDlg, self).__init__()
         self.origin = origin
@@ -8348,9 +8310,10 @@ class RenderDlg(QDialog):
         self.core = self.plugin.core
         self.core.parentWindow(self)
         self.state = state
+        self.sm = state.ui.stateManager
         self.showSm = False
-        if self.core.sm.isVisible():
-            self.core.sm.setHidden(True)
+        if self.sm.isVisible():
+            self.sm.setHidden(True)
             self.showSm = True
 
         self.setupUi()
@@ -8386,18 +8349,23 @@ class RenderDlg(QDialog):
     def closeEvent(self, event: Any) -> None:
         """Handle dialog close event.
         
-        Restores State Manager visibility and shows current state.
+        Returns borrowed settings and restores the State Manager's current state.
         
         Args:
             event: Qt close event
         """
-        if self.core.sm:
-            curItem = self.core.sm.getCurrentItem(self.core.sm.activeList)
+        if self.state and self.state.ui.parentWidget() == self:
+            self.state.ui.hide()
+            self.state.ui.setParent(self.sm)
+
+        if self.sm:
+            curItem = self.sm.getCurrentItem(self.sm.activeList)
             if self.state and curItem and id(self.state) == id(curItem):
-                self.core.sm.showState()
+                self.sm.showState()
+                self.state.ui.show()
 
             if self.showSm:
-                self.core.sm.setHidden(False)
+                self.sm.setHidden(False)
 
         event.accept()
 
@@ -8410,7 +8378,7 @@ class RenderDlg(QDialog):
         """
         self.hide()
 
-        sm = self.core.getStateManager()
+        sm = self.sm
         sanityChecks = True
         version = None
         saveScene = None

@@ -120,8 +120,10 @@ class GLVideoDisplay(QOpenGLWidget):
     def __init__(self, Player: 'PreviewPlayer_GL', core: 'PrismCore', FxData: 'FxControlsData', OcioModule: Any = None, parent=None):
         super().__init__(parent)
 
-        #   Configure OpenGL Format for Alpha Display
+        #   GLSL 330 requires a modern context; macOS defaults to legacy OpenGL.
         fmt = self.format()
+        fmt.setVersion(3, 3)
+        fmt.setProfile(QSurfaceFormat.CoreProfile)
         fmt.setAlphaBufferSize(8)
         self.setFormat(fmt)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -1298,7 +1300,7 @@ class GLVideoDisplay(QOpenGLWidget):
 
 
     @err_catcher(name=__name__)
-    def _compileShaderProgram(self, vert_src: str, frag_src: str) -> int:
+    def _compileShaderProgram(self, vert_src: str, frag_src: str) -> Optional[int]:
         '''Compiles a GLSL shader program from vertex and fragment shader code.
 
         Args:
@@ -1306,32 +1308,48 @@ class GLVideoDisplay(QOpenGLWidget):
             frag_src (str): The source code for the fragment shader.
 
         Returns:
-            int: The OpenGL program ID if compilation and linking succeed, None otherwise.
+            Optional[int]: The OpenGL program ID if compilation and linking succeed, None otherwise.
         '''
 
         #   Compile the Shaders
         vs = self._compileShader(vert_src, GL_VERTEX_SHADER)
-        fs = self._compileShader(frag_src, GL_FRAGMENT_SHADER)
-
-        #   Create a GL Progrm and Add Shaders
-        program = glCreateProgram()
-        glAttachShader(program, vs)
-        glAttachShader(program, fs)
-        glLinkProgram(program)
-
-        #   Check for Link Errors
-        if not glGetProgramiv(program, GL_LINK_STATUS):
-            err = glGetProgramInfoLog(program).decode()
-            logger.warning(f"ERROR: GLSL link error: {err}")
-
-            glDeleteProgram(program)
+        if not vs:
             return None
-             
-        return program
+
+        fs = None
+        program = None
+        linked = False
+        try:
+            fs = self._compileShader(frag_src, GL_FRAGMENT_SHADER)
+            if not fs:
+                return None
+
+            program = glCreateProgram()
+            if not program:
+                logger.error("ERROR: Failed to create GLSL program")
+                return None
+
+            glAttachShader(program, vs)
+            glAttachShader(program, fs)
+            glLinkProgram(program)
+
+            if not glGetProgramiv(program, GL_LINK_STATUS):
+                err = glGetProgramInfoLog(program).decode()
+                logger.warning(f"ERROR: GLSL link error: {err}")
+                return None
+
+            linked = True
+            return program
+        finally:
+            if program and not linked:
+                glDeleteProgram(program)
+            glDeleteShader(vs)
+            if fs:
+                glDeleteShader(fs)
     
 
     @err_catcher(name=__name__)
-    def _compileShader(self, src: str, shader_type: int) -> int:
+    def _compileShader(self, src: str, shader_type: int) -> Optional[int]:
         '''Compiles a GLSL shader from source code.
 
         Args:
@@ -1339,11 +1357,14 @@ class GLVideoDisplay(QOpenGLWidget):
             shader_type (int): The type of shader (e.g., GL_VERTEX_SHADER or GL_FRAGMENT_SHADER).
 
         Returns:
-            int: The OpenGL shader ID if compilation succeeds, None otherwise.
+            Optional[int]: The OpenGL shader ID if compilation succeeds, None otherwise.
         '''
 
         #   Create Empty Shader
         shader = glCreateShader(shader_type)
+        if not shader:
+            logger.error(f"ERROR: Failed to create GLSL shader: [{shader_type}]")
+            return None
 
         #   Compile Using Shader Code
         glShaderSource(shader, src)

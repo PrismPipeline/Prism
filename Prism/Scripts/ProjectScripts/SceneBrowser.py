@@ -1290,26 +1290,22 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
     @err_catcher(name=__name__)
     def rclFile(self, pos: Any) -> None:
         """Handle right-click on scenefile table.
+
+        Empty space opens the task-level menu, including before a model is set.
         
         Args:
             pos: Click position.
         """
         idx = self.tw_scenefiles.indexAt(pos)
-        if idx != -1:
-            irow = idx.row()
-            filepath = self.core.fixPath(
-                self.tw_scenefiles.model().index(irow, 0).data(Qt.UserRole)
-            )
-            self.tw_scenefiles.setCurrentIndex(
-                self.tw_scenefiles.model().createIndex(irow, 0)
-            )
+        if idx.isValid():
+            fileIndex = idx.sibling(idx.row(), 0)
+            filepath = self.core.fixPath(fileIndex.data(Qt.UserRole))
+            self.tw_scenefiles.setCurrentIndex(fileIndex)
         else:
             filepath = ""
-            self.tw_scenefiles.setCurrentIndex(
-                self.tw_scenefiles.model().createIndex(-1, 0)
-            )
+            self.tw_scenefiles.setCurrentIndex(QModelIndex())
 
-        self.openScenefileContextMenu(filepath)
+        self.openScenefileContextMenu(filepath, source=idx)
 
     @err_catcher(name=__name__)
     def rclItemView(self, pos: Any) -> None:
@@ -1322,13 +1318,14 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
         self.openScenefileContextMenu()
 
     @err_catcher(name=__name__)
-    def openScenefileContextMenu(self, filepath: Optional[str] = None) -> None:
+    def openScenefileContextMenu(self, filepath: Optional[str] = None, source: Optional[Any] = None) -> None:
         """Open scenefile context menu.
         
         Shows options for creating, building, loading, and managing scenefiles.
         
         Args:
             filepath: Optional specific scenefile path, None for task directory.
+            source: Scenefile table index or item widget for launch feedback.
         """
         curDep = self.getCurrentDepartment()
         curTask = self.getCurrentTask()
@@ -1351,6 +1348,25 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
                 filepath = self.core.convertPath(filepath, "local")
 
         rcmenu = QMenu(self)
+        if isScenefile and self.core.appPlugin.pluginName == "Standalone":
+            apps = self.core.getAppsForScenefile(filepath)
+            if apps:
+                openMenu = QMenu(self.core.tr("Open with"), rcmenu)
+                for app in apps:
+                    action = QAction(app["name"], openMenu)
+                    if app.get("icon"):
+                        action.setIcon(QIcon(app["icon"]))
+
+                    action.triggered.connect(
+                        lambda checked=False, selectedApp=app: self.exeFile(
+                            filepath, source=source, app=selectedApp
+                        )
+                    )
+                    openMenu.addAction(action)
+
+                rcmenu.addMenu(openMenu)
+                rcmenu.addSeparator()
+
         if getattr(self.core.appPlugin, "canBuildScene", False) and os.getenv("PRISM_SHOW_BUILD", "1") == "1":
             if os.path.normpath(filepath) == os.path.normpath(self.core.getCurrentFileName()):
                 buildAct = QAction("Update Scene...", self)
@@ -1500,12 +1516,24 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
     def prepareNewVersion(self, location: str = "global") -> None:
         """Prepare and copy path for next version to clipboard.
         
-        Generates next version path and saves version info.
+        Generates next version path and saves version info for a complete entity selection.
         
         Args:
             location: Storage location ("global" or "local").
         """
         curEntity = self.getCurrentEntity()
+        if (
+            not curEntity
+            or curEntity.get("type") not in ("asset", "shot")
+            or (curEntity["type"] == "asset" and not curEntity.get("asset_path"))
+            or (
+                curEntity["type"] == "shot"
+                and ("sequence" not in curEntity or not curEntity.get("shot"))
+            )
+        ):
+            self.core.popup("Please select an asset or shot before copying the path for the next version.")
+            return
+
         curDep = self.getCurrentDepartment()
         curTask = self.getCurrentTask()
         if not curDep or not curTask:
@@ -1565,7 +1593,7 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
         self.exeFile(filepath, source=index)
 
     @err_catcher(name=__name__)
-    def exeFile(self, filepath: str, source: Optional[Any] = None) -> None:
+    def exeFile(self, filepath: str, source: Optional[Any] = None, app: Optional[Dict[str, Any]] = None) -> None:
         """Execute/open a scenefile.
         
         Opens file and optionally closes browser.
@@ -1573,8 +1601,12 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
         Args:
             filepath: Path to scenefile to open.
             source: Optional source of the open request (e.g., table index). Defaults to None.
+            app: Optional application dictionary selected from the Open with menu.
         """
-        result = self.core.entities.openScenefile(filepath)
+        if app is None:
+            result = self.core.entities.openScenefile(filepath)
+        else:
+            result = self.core.entities.openScenefile(filepath, app=app)
         if not result:
             return
 
@@ -1649,7 +1681,7 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
                 "Please verify that the correct executable is configured or that a default application for %s files is set in your system settings." % os.path.splitext(filepath)[1]
             )
             msg += "\n\n%s %s" % (self.core.tr("Exit code:"), initialExitCode)
-            self.core.popup(msg, parent=self)
+            self.showProcessLaunchWarning(process, msg)
             return
 
         targetParent = self
@@ -1803,7 +1835,7 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
                 if exitCode not in [None, 0]:
                     msg += "\n\n%s %s" % (self.core.tr("Exit code:"), exitCode)
 
-                self.core.popup(msg, parent=self)
+                self.showProcessLaunchWarning(process, msg)
 
         checkTimer.timeout.connect(checkProcessClosed)
         fadeOutTimer.timeout.connect(startFadeOut)
@@ -1815,6 +1847,55 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
         checkTimer.start()
         fadeOutTimer.start(2300)
         cleanupTimer.start(3000)
+
+    @err_catcher(name=__name__)
+    def showProcessLaunchWarning(self, process: Any, message: str) -> None:
+        """Offer captured diagnostics when a launched DCC exits early."""
+        showOutput = self.core.tr("Show Output")
+        close = self.core.tr("Close")
+        result = self.core.popupQuestion(
+            message, title=self.core.tr("Prism - Warning"),
+            buttons=[showOutput, close], default=close, escapeButton=close,
+            icon=QMessageBox.Warning, parent=self,
+        )
+        if result != showOutput:
+            return
+
+        if not hasattr(process, "prismOutput"):
+            self.core.popup(
+                self.core.tr(
+                    "Process output was not captured. Set "
+                    "PRISM_CAPTURE_SUBPROCESS_OUTPUT=1 in the standalone "
+                    "environment and launch the DCC again."
+                ),
+                parent=self,
+            )
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.core.tr("Process Output"))
+        dialog.resize(900, 600)
+        layout = QVBoxLayout(dialog)
+        output = QPlainTextEdit(dialog)
+        output.setReadOnly(True)
+        layout.addWidget(output)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def refreshOutput() -> None:
+            text = self.core.getProcessOutput(process)
+            if text != output.toPlainText():
+                output.setPlainText(text)
+
+        timer = QTimer(dialog)
+        timer.setInterval(100)
+        timer.timeout.connect(refreshOutput)
+        refreshOutput()
+        timer.start()
+        dialog.exec_()
+        timer.stop()
+        dialog.deleteLater()
 
     @err_catcher(name=__name__)
     def buildScene(self) -> None:
@@ -2478,7 +2559,7 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
                 publicFile = (
                     self.projectBrowser
                     and len(self.projectBrowser.locations) > 1
-                    and self.core.paths.getLocationFromPath(os.path.normpath(scenefile)) == "global"
+                    and self.core.paths.getLocationFromPath(scenefile, filetype="scenefile") == "global"
                 )
                 icon = self.core.getIconForFileType(data["extension"])
                 if icon:
@@ -3708,8 +3789,10 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
                 continue
 
             for entity in entities:
-                basePath = self.core.getEntityPath(reqEntity="step", entity=entity)
-                if not os.path.exists(os.path.join(basePath, dep["abbreviation"])):
+                departmentPath = self.core.getEntityPath(
+                    entity=entity, step=dep["abbreviation"]
+                )
+                if not os.path.exists(departmentPath):
                     validDeps.append(dep)
                     break
 
@@ -3817,7 +3900,6 @@ class SceneBrowser(QWidget, SceneBrowser_ui.Ui_w_sceneBrowser):
         comment = dlg_ec.e_item.text()
         newPath = self.core.entities.setComment(filepath, comment)
 
-        self.refreshScenefilesThreaded(wait=True)
         fileNameData = self.core.getScenefileData(newPath)
         self.navigate(data=fileNameData)
 
@@ -4808,10 +4890,9 @@ class ScenefileItem(QWidget):
         self.lo_main.addStretch(1000)
         self.locationLabels = {}
         if self.browser.projectBrowser and len(self.browser.projectBrowser.locations) > 1:
-            self.spacer7 = QSpacerItem(0, 10, QSizePolicy.Fixed, QSizePolicy.Fixed)
-            self.spacer8 = QSpacerItem(0, 20, QSizePolicy.Fixed, QSizePolicy.Fixed)
             self.lo_location = QVBoxLayout()
-            self.lo_location.addItem(self.spacer7)
+            self.lo_location.setSpacing(4)
+            self.lo_location.addStretch()
 
             for location in self.browser.projectBrowser.locations:
                 l_loc = QLabel()
@@ -4827,7 +4908,7 @@ class ScenefileItem(QWidget):
                 
                 self.lo_location.addWidget(l_loc)
 
-            self.lo_location.addItem(self.spacer8)
+            self.lo_location.addStretch()
             self.lo_main.addLayout(self.lo_location)
 
         self.lo_main.addLayout(self.lo_user)
@@ -4865,7 +4946,8 @@ class ScenefileItem(QWidget):
         if not comment and not version:
             comment = os.path.basename(self.data.get("filename", ""))
 
-        self.refreshPreview()
+        if self.refreshPreview() is False:
+            return
         self.l_version.setText(version)
         self.setIcon(icon)
         self.l_comment.setText(str(comment))
@@ -4882,7 +4964,7 @@ class ScenefileItem(QWidget):
                     self.locationLabels["global"].setHidden(False)
 
                 elif loc.get("name") == "local" and self.core.useLocalFiles:
-                    localPath = self.core.convertPath(self.data["filename"], "local")
+                    localPath = self.core.convertPath(self.data["filename"], "local", filetype="scenefile")
                     if os.path.exists(localPath):
                         self.locationLabels["local"].setHidden(False)
 
@@ -4911,9 +4993,14 @@ class ScenefileItem(QWidget):
             self.l_icon.setPixmap(pmap)
 
     @err_catcher(name=__name__)
-    def refreshPreview(self) -> None:
+    def refreshPreview(self) -> Optional[bool]:
         """Refresh the preview image.
+
+        Returns False if the row or preview label was deleted.
         """
+        if not self.core.isObjectValid(self) or not self.core.isObjectValid(self.l_preview):
+            return False
+        previewLabel = self.l_preview
         windowHandle = self.window().windowHandle()
         screen = windowHandle.screen() if windowHandle else QApplication.primaryScreen()
         devicePixelRatio = screen.devicePixelRatio() if screen else 1
@@ -4929,7 +5016,9 @@ class ScenefileItem(QWidget):
             ppixmap, radius=round(10 * devicePixelRatio)
         )
         ppixmap.setDevicePixelRatio(devicePixelRatio)
-        self.l_preview.setPixmap(ppixmap)
+        if not self.core.isObjectValid(self) or not self.core.isObjectValid(previewLabel):
+            return False
+        previewLabel.setPixmap(ppixmap)
 
     @err_catcher(name=__name__)
     def getRoundedLeftPreviewPixmap(self, pixmap: QPixmap, radius: int = 10) -> QPixmap:
@@ -5081,7 +5170,10 @@ class ScenefileItem(QWidget):
         if self.data.get("icon", ""):
             return self.data["icon"]
         else:
-            return self.data.get("color", [128, 128, 128])
+            color = self.data.get("color", [128, 128, 128])
+            if isinstance(color, (list, tuple)):
+                color = QColor(*color)
+            return color
 
     @err_catcher(name=__name__)
     def applyStyle(self, styleType: str) -> None:
@@ -5222,7 +5314,7 @@ class ScenefileItem(QWidget):
         Args:
             pos: Click position.
         """
-        self.browser.openScenefileContextMenu(self.data["filename"])
+        self.browser.openScenefileContextMenu(self.data["filename"], source=self)
 
     @err_catcher(name=__name__)
     def previewRightClicked(self, pos: Any) -> None:

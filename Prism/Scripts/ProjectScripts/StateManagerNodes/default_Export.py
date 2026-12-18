@@ -57,6 +57,9 @@ class ExportClass(object):
     Provides functionality to export selected objects or entire scenes to various
     file formats (FBX, OBJ, ABC, etc.). Supports context-based naming, version control,
     frame range selection, and render farm submission.
+    New Asset accepts assetname or folder/assetname; New Shot accepts sequence/shot
+    with an optional episode prefix when episodes are enabled. Entities are created
+    on export. Plugins can register additional contexts through onStateStartup.
     
     Attributes:
         className (str): Node type identifier ("Export")
@@ -120,7 +123,14 @@ class ExportClass(object):
         self.e_name.setVisible(False)
         self.gb_submit.setChecked(False)
 
-        self.cb_context.addItems(["From scenefile", "Custom"])
+        self.cb_context.addItems(["From scenefile", "Custom", "New Asset", "New Shot"])
+        self.exportContexts = {}
+        self.contextPaths = {}
+        self.e_contextPath = QLineEdit(self.w_context)
+        self.w_context.layout().insertWidget(
+            self.w_context.layout().indexOf(self.b_context), self.e_contextPath
+        )
+        self.e_contextPath.setHidden(True)
         self.curCam = None
         self.chb_master.setChecked(os.getenv("PRISM_ENABLE_MASTER_DFT", "1") == "1")
 
@@ -199,7 +209,11 @@ class ExportClass(object):
         Args:
             data: Dictionary containing saved state configuration
         """
+        if "contextPaths" in data:
+            self.contextPaths = data["contextPaths"].copy()
         if "contextType" in data:
+            if self.cb_context.findText(data["contextType"]) == -1:
+                self.cb_context.addItem(data["contextType"])
             self.setContextType(data["contextType"])
         if "customContext" in data:
             self.customContext = data["customContext"]
@@ -302,6 +316,7 @@ class ExportClass(object):
         self.e_name.textChanged.connect(self.nameChanged)
         self.e_name.editingFinished.connect(self.stateManager.saveStatesToScene)
         self.cb_context.activated.connect(self.onContextTypeChanged)
+        self.e_contextPath.textChanged.connect(self.onContextPathChanged)
         self.b_context.clicked.connect(self.selectContextClicked)
         self.b_changeTask.clicked.connect(self.changeTask)
         self.cb_rangeType.activated.connect(self.rangeTypeChanged)
@@ -432,6 +447,11 @@ class ExportClass(object):
         
         Allows user to select a custom entity (asset/shot) for export context.
         """
+        handler = self.exportContexts.get(self.getContextType(), {}).get("browse")
+        if handler:
+            handler(self)
+            return
+
         self.dlg_entity = self.stateManager.entityDlg(self)
         data = self.getCurrentContext()
         self.dlg_entity.w_entities.navigate(data)
@@ -599,7 +619,7 @@ class ExportClass(object):
         """Get the current context type.
         
         Returns:
-            Context type string ("From scenefile" or "Custom")
+            Selected built-in or plugin context type.
         """
         contextType = self.cb_context.currentText()
         return contextType
@@ -978,7 +998,25 @@ class ExportClass(object):
         
         Updates the context label with current entity information.
         """
-        if self.getContextType() == "Custom":
+        ctype = self.getContextType()
+        settings = self.exportContexts.get(ctype, {})
+        isPath = ctype in ("New Asset", "New Shot") or bool(settings)
+        self.e_contextPath.setVisible(isPath)
+        self.e_contextPath.blockSignals(True)
+        self.e_contextPath.setText(self.contextPaths.get(ctype, ""))
+        self.e_contextPath.blockSignals(False)
+        placeholders = {
+            "New Asset": "assetname or folder/assetname",
+            "New Shot": "sequence/shot or episode/sequence/shot",
+        }
+        self.e_contextPath.setPlaceholderText(settings.get("placeholder", placeholders.get(ctype, "")))
+        self.e_contextPath.setToolTip(self.e_contextPath.placeholderText())
+        self.w_master.setVisible(self.core.products.getUseMaster() and not self.isFlatExport())
+        self.w_sCamShot.setVisible(
+            self.getOutputType() == "ShotCam"
+            and (not self.allowCustomContext or ctype == "From scenefile")
+        )
+        if ctype == "Custom":
             context = self.getCurrentContext()
             contextStr = self.getContextStrFromEntity(context)
             self.l_context.setHidden(False)
@@ -990,7 +1028,66 @@ class ExportClass(object):
                 self.b_context.setPalette(self.warnPalette)
         else:
             self.l_context.setHidden(True)
-            self.b_context.setHidden(True)
+            self.b_context.setVisible(bool(settings.get("browse")))
+
+    def addExportContext(self, name: str, **settings: Any) -> None:
+        """Register a plugin context during the onStateStartup callback.
+
+        Settings can provide getContext(state), validate(state), browse(state),
+        getOutputName(state, **productPathArgs), placeholder and flatOutput.
+        """
+        self.exportContexts[name] = settings
+        if self.cb_context.findText(name) == -1:
+            self.cb_context.addItem(name)
+
+    def onContextPathChanged(self, text: str) -> None:
+        self.contextPaths[self.getContextType()] = text
+        self.stateManager.saveStatesToScene()
+
+    def getNewEntityContext(self) -> Dict[str, Any]:
+        path = self.contextPaths.get(self.getContextType(), "").strip().replace("\\", "/")
+        parts = path.split("/")
+        if any(
+            not part or part in (".", "..") or part.endswith((".", " "))
+            or self.core.validateStr(part) != part
+            or any(ord(char) < 32 for char in part)
+            for part in parts
+        ):
+            return {}
+
+        if self.getContextType() == "New Asset":
+            if not self.core.entities.isValidAssetName(parts[-1]):
+                return {}
+            return {"type": "asset", "asset_path": path, "asset": parts[-1]}
+
+        if len(parts) not in (2, 3):
+            return {}
+        if len(parts) == 3 and not self.core.projects.getUseEpisodes():
+            return {}
+        context = {"type": "shot", "sequence": parts[-2], "shot": parts[-1]}
+        if len(parts) == 3:
+            context["episode"] = parts[0]
+        return context
+
+    def validateExportContext(self) -> str:
+        if not self.allowCustomContext:
+            return ""
+        ctype = self.getContextType()
+        if ctype in ("New Asset", "New Shot"):
+            if not self.getNewEntityContext():
+                return "Invalid %s context. Enter %s." % (
+                    ctype, "assetname or folder/assetname" if ctype == "New Asset"
+                    else "sequence/shot (optionally episode/sequence/shot when episodes are enabled)"
+                )
+            if ctype == "New Asset" and self.getOutputType() == "ShotCam":
+                return "ShotCam exports require a shot context."
+        elif ctype in self.exportContexts:
+            validate = self.exportContexts[ctype].get("validate")
+            if validate:
+                return validate(self) or ""
+        elif ctype not in ("From scenefile", "Custom"):
+            return "Export context is unavailable: %s. Load its plugin or select another context." % ctype
+        return ""
 
     @err_catcher(name=__name__)
     def getCurrentContext(self) -> Dict[str, Any]:
@@ -1002,6 +1099,12 @@ class ExportClass(object):
         context = {}
         if self.allowCustomContext:
             ctype = self.getContextType()
+            if ctype in ("New Asset", "New Shot"):
+                return self.getNewEntityContext()
+            if ctype in self.exportContexts:
+                return self.exportContexts[ctype]["getContext"](self)
+            if ctype not in ("From scenefile", "Custom"):
+                return {}
             if ctype == "Custom":
                 context = self.customContext
 
@@ -1296,6 +1399,9 @@ class ExportClass(object):
             List containing [state_name, warnings_list]
         """
         warnings = []
+        contextError = self.validateExportContext()
+        if contextError:
+            warnings.append([contextError, "", 3])
 
         rangeType = self.cb_rangeType.currentText()
         startFrame, endFrame = self.getFrameRange(rangeType)
@@ -1358,7 +1464,13 @@ class ExportClass(object):
             else:
                 framePadding = "#" * self.core.framePadding
 
-        outputPathData = self.core.products.generateProductPath(
+        generatePath = self.core.products.generateProductPath
+        if self.allowCustomContext:
+            handler = self.exportContexts.get(self.getContextType(), {}).get("getOutputName")
+            if handler:
+                generatePath = lambda **kwargs: handler(self, **kwargs)
+
+        outputPathData = generatePath(
             entity=context,
             task=product,
             extension=extension,
@@ -1369,6 +1481,8 @@ class ExportClass(object):
             returnDetails=True,
         )
 
+        if not outputPathData or not outputPathData.get("path"):
+            return
         outputFolder = os.path.dirname(outputPathData["path"])
         hVersion = outputPathData["version"]
 
@@ -1382,6 +1496,8 @@ class ExportClass(object):
             True if master version will be updated
         """
         useMaster = self.core.products.getUseMaster()
+        if self.isFlatExport():
+            return False
         if not useMaster:
             return False
 
@@ -1429,6 +1545,9 @@ class ExportClass(object):
         """
         rangeType = self.cb_rangeType.currentText()
         startFrame, endFrame = self.getFrameRange(rangeType)
+        contextError = self.validateExportContext()
+        if contextError:
+            return [self.state.text(0) + ": error - " + contextError]
         if startFrame is None:
             return [self.state.text(0) + ": error - Framerange is invalid"]
 
@@ -1442,15 +1561,21 @@ class ExportClass(object):
                     + ": error - No camera specified. Skipped the activation of this state."
                 ]
 
-            if self.cb_sCamShot.currentText() == "":
+            if self.getCurrentContext().get("type") != "shot":
                 return [
                     self.state.text(0)
                     + ": error - No Shot specified. Skipped the activation of this state."
                 ]
 
+            entityError = self.createExportEntity()
+            if entityError:
+                return [self.state.text(0) + ": error - " + entityError]
             fileName = self.core.getCurrentFileName()
             context = self.getCurrentContext()
-            outputName, outputPath, hVersion = self.getOutputName(useVersion=useVersion)
+            output = self.getOutputName(useVersion=useVersion)
+            if not output:
+                return [self.state.text(0) + ": error - Could not generate an export path."]
+            outputName, outputPath, hVersion = output
 
             outLength = len(outputName)
             if platform.system() == "Windows" and os.getenv("PRISM_IGNORE_PATH_LENGTH") != "1" and outLength > 255:
@@ -1500,7 +1625,7 @@ class ExportClass(object):
             details["resolution"] = getattr(self.core.appPlugin, "getResolution", lambda: None)()
             details["comment"] = self.getComment()
 
-            details.update(self.cb_sCamShot.currentData())
+            details.update(context)
             details["entityType"] = "shot"
             details["type"] = "shot"
             if "asset_path" in details:
@@ -1509,9 +1634,7 @@ class ExportClass(object):
             if startFrame != endFrame:
                 details["fps"] = self.core.getFPS()
 
-            infoPath = self.core.products.getVersionInfoPathFromProductFilepath(
-                outputName
-            )
+            infoPath = self.getExportVersionInfoPath(outputName + ".abc")
             self.core.saveVersionInfo(filepath=infoPath, details=details)
 
             self.core.appPlugin.sm_export_exportShotcam(
@@ -1521,9 +1644,7 @@ class ExportClass(object):
             outputName += ".abc"
             self.setLastPath(outputName)
 
-            useMaster = self.core.products.getUseMaster()
-            if useMaster and self.getUpdateMasterVersion():
-                self.core.products.updateMasterVersion(outputName)
+            self.handleMasterVersion(outputName)
 
             kwargs = {
                 "state": self,
@@ -1575,9 +1696,15 @@ class ExportClass(object):
                     + ": error - No objects chosen. Skipped the activation of this state."
                 ]
 
+            entityError = self.createExportEntity()
+            if entityError:
+                return [self.state.text(0) + ": error - " + entityError]
             fileName = self.core.getCurrentFileName()
             context = self.getCurrentContext()
-            outputName, outputPath, hVersion = self.getOutputName(useVersion=useVersion)
+            output = self.getOutputName(useVersion=useVersion)
+            if not output:
+                return [self.state.text(0) + ": error - Could not generate an export path."]
+            outputName, outputPath, hVersion = output
 
             outLength = len(outputName)
             if platform.system() == "Windows" and os.getenv("PRISM_IGNORE_PATH_LENGTH") != "1" and outLength > 255:
@@ -1629,11 +1756,9 @@ class ExportClass(object):
                 details["fps"] = self.core.getFPS()
 
             details.update(extraVersionInfo)
-            infoPath = self.core.products.getVersionInfoPathFromProductFilepath(
-                outputName
-            )
+            infoPath = self.getExportVersionInfoPath(outputName)
             self.core.saveVersionInfo(filepath=infoPath, details=details)
-            if self.core.products.getUseProductPreviews():
+            if self.core.products.getUseProductPreviews() and not self.isFlatExport():
                 preview = self.core.products.generateProductPreview()
                 if preview:
                     self.core.products.setProductPreview(os.path.dirname(outputName), preview)
@@ -1705,18 +1830,42 @@ class ExportClass(object):
                 elif not submitResult or (not submitResult.startswith(
                     "Execute Canceled"
                 ) and not submitResult.startswith("Execute failed")):
-                    erStr = "%s ERROR - houExportPublish %s:\n%s" % (
+                    erStr = "%s ERROR - defaultExportPublish %s:\n%s" % (
                         time.strftime("%d/%m/%y %X"),
                         self.core.version,
                         submitResult,
                     )
-                    self.core.writeErrorLog(erStr)
+                    renderfarmPlugin = self.core.plugins.getRenderfarmPlugin(self.cb_manager.currentText())
+                    knownError = renderfarmPlugin and getattr(
+                        renderfarmPlugin, "isKnownSubmissionError", lambda response: False
+                    )(submitResult)
+                    if not knownError:
+                        self.core.writeErrorLog(erStr)
 
                 return [self.state.text(0) + " - error - " + submitResult]
             elif os.path.exists(outputName) or self.core.media.getFilesFromSequence(outputName) or not validateOutput:
                 return [self.state.text(0) + " - success"]
             else:
                 return [self.state.text(0) + " - unknown error (files do not exist)"]
+
+    def createExportEntity(self) -> str:
+        if self.allowCustomContext and self.getContextType() in ("New Asset", "New Shot"):
+            result = self.core.entities.createEntity(self.getCurrentContext(), silent=True)
+            if not result:
+                return "Failed to create export entity."
+            if result.get("error"):
+                return result["error"]
+        return ""
+
+    def isFlatExport(self) -> bool:
+        return self.allowCustomContext and bool(
+            self.exportContexts.get(self.getContextType(), {}).get("flatOutput")
+        )
+
+    def getExportVersionInfoPath(self, outputName: str) -> str:
+        if self.isFlatExport():
+            return outputName
+        return self.core.products.getVersionInfoPathFromProductFilepath(outputName)
 
     @err_catcher(name=__name__)
     def getStateProps(self) -> Dict[str, Any]:
@@ -1738,6 +1887,7 @@ class ExportClass(object):
                 "stateName": self.e_name.text(),
                 "contextType": self.getContextType(),
                 "customContext": self.customContext,
+                "contextPaths": self.contextPaths.copy(),
                 "productname": self.getProductname(),
                 "rangeType": str(self.cb_rangeType.currentText()),
                 "startframe": self.sp_rangeStart.value(),

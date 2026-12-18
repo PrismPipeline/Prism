@@ -104,6 +104,49 @@ class Prism_Houdini_externalAccess_Functions(object):
         self.core.registerCallback(
             "getAvailableSceneBuildingSteps", self.getAvailableSceneBuildingSteps, plugin=self.plugin
         )
+        self.core.registerCallback(
+            "getAppsForScenefile", self.getAppsForScenefile, plugin=self.plugin
+        )
+
+    @err_catcher(name=__name__)
+    def getAppsForScenefile(self, filepath: str) -> List[Dict[str, Any]]:
+        """Get applications that can open a given scenefile.
+
+        Args:
+            filepath (str): Scenefile path.
+
+        Returns:
+            list: Application launch dictionaries for Houdini Core and FX.
+                Existing executable paths use argument lists; other overrides
+                are preserved as shell commands.
+        """
+        _, ext = os.path.splitext(filepath)
+        apps = []
+        if ext in self.plugin.sceneFormats:
+            houdiniPath = self.core.getExecutableOverride(self.plugin.pluginName)
+            if houdiniPath:
+                executable = houdiniPath
+                if executable.startswith('"') and executable.endswith('"'):
+                    executable = executable[1:-1]
+
+                isExecutable = os.path.isfile(os.path.expandvars(executable))
+                if isExecutable:
+                    houdiniPath = executable
+
+                for name, flag in [("Houdini Core", "-core"), ("Houdini FX", "-force-fx-license")]:
+                    args = [houdiniPath, flag]
+                    if self.core.getConfig("houdini", "openInManual"):
+                        args.append("-n")
+
+                    apps.append({
+                        "name": name,
+                        "path": args,
+                        "icon": self.plugin.appIcon,
+                        "pluginName": self.plugin.pluginName,
+                        "shell": not isExecutable,
+                    })
+
+        return apps
 
     @err_catcher(name=__name__)
     def userSettings_loadUI(self, origin: Any, tab: Any) -> None:
@@ -319,7 +362,7 @@ class Prism_Houdini_externalAccess_Functions(object):
     def customizeExecutable(self, origin: Any, appPath: str, filepath: str) -> bool:
         """Customize Houdini executable launch with manual update mode.
         
-        Opens Houdini with -n flag for manual update mode if configured.
+        Opens Houdini with -n and the configured launch environment if enabled.
         
         Args:
             origin: Calling object.
@@ -327,7 +370,7 @@ class Prism_Houdini_externalAccess_Functions(object):
             filepath: Path to scene file to open.
         
         Returns:
-            True if file was started, False otherwise.
+            True if launch was handled (including cancellation), False otherwise.
         """
         fileStarted = False
         if self.core.getConfig("houdini", "openInManual"):
@@ -346,9 +389,24 @@ class Prism_Houdini_externalAccess_Functions(object):
 
             if appPath:
                 args = [appPath, "-n", self.core.fixPath(filepath)]
+                dccEnv = self.core.startEnv.copy()
+                usrEnv = self.core.users.getUserEnvironment(appPluginName="Houdini")
+                for envVar in usrEnv:
+                    dccEnv[envVar["key"]] = envVar["value"]
+
+                prjEnv = self.core.projects.getProjectEnvironment(appPluginName="Houdini")
+                for envVar in prjEnv:
+                    dccEnv[envVar["key"]] = envVar["value"]
+
+                result = self.core.callback(name="preLaunchApp", args=[args, dccEnv])
+                for res in result:
+                    if isinstance(res, dict) and res.get("cancel", False):
+                        # Prevent openFile from falling back to a normal launch.
+                        return True
+
                 logger.debug("opening Houdini: %s" % args)
                 try:
-                    subprocess.Popen(args, env=self.core.startEnv)
+                    subprocess.Popen(args, env=dccEnv)
                 except:
                     mods = QApplication.keyboardModifiers()
                     if mods == Qt.ControlModifier:
@@ -358,7 +416,7 @@ class Prism_Houdini_externalAccess_Functions(object):
                             msg = "Executable doesn't exist:\n\n%s\n\nCheck your executable override in the Prism User Settings." % args[0]
                         self.core.popup(msg)
                     else:
-                        subprocess.Popen(" ".join(args), env=self.core.startEnv, shell=True)
+                        subprocess.Popen(" ".join(args), env=dccEnv, shell=True)
                         fileStarted = True
                 else:
                     fileStarted = True

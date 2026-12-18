@@ -240,12 +240,12 @@ class PathManager(object):
         reqEntity: Optional[str] = None,
         location: str = "global"
     ) -> str:
-        """Get file system path for an entity or department.
+        """Get the template-resolved file system path for an entity, department, or task.
         
         Args:
             entity: Entity dict containing type ('asset', 'shot', etc.) and entity data.
             step: Optional department/step name.
-            category: Optional category within the department.
+            category: Optional task name resolved using the tasks template.
             reqEntity: If 'step', returns parent department folder path.
             location: Storage location. Defaults to 'global'.
             
@@ -258,16 +258,17 @@ class PathManager(object):
         context = entity.copy()
         if step:
             context["department"] = step
-            path = self.core.projects.getResolvedProjectStructurePath(
-                "departments", context
-            )
-
             odlPrj = (
                 self.core.compareVersions(self.core.projectVersion, "v1.2.1.6")
                 == "lower"
             )
             if (entity["type"] != "asset" or not odlPrj) and category:
-                path = os.path.join(path, category)
+                context["task"] = category
+                key = "tasks"
+            else:
+                key = "departments"
+
+            path = self.core.projects.getResolvedProjectStructurePath(key, context)
         elif reqEntity == "step":
             path = self.core.projects.getResolvedProjectStructurePath(
                 "departments", context
@@ -920,7 +921,8 @@ class PathManager(object):
     def getLocationFromPath(self, path: str, filetype: Optional[str] = None) -> Optional[str]:
         """Determine the storage location name from a path.
         
-        Checks both export and render product paths.
+        Checks both export and render product paths. Scenefiles match complete
+        directory boundaries, preferring the most specific project root.
         
         Args:
             path: Path to check.
@@ -934,11 +936,15 @@ class PathManager(object):
             if not getattr(self.core, "projectPath", None):
                 return
 
-            if path.startswith(os.path.normpath(self.core.projectPath)):
-                return "global"
+            path = os.path.normpath(path)
+            scenePaths = {"global": os.path.normpath(self.core.projectPath)}
+            if self.core.useLocalFiles:
+                scenePaths["local"] = os.path.normpath(self.core.localProjectPath)
 
-            if self.core.useLocalFiles and path.startswith(os.path.normpath(self.core.localProjectPath)):
-                return "local"
+            for location in sorted(scenePaths, key=lambda name: len(scenePaths[name]), reverse=True):
+                root = scenePaths[location]
+                if path == root or path.startswith(os.path.join(root, "")):
+                    return location
 
         if not filetype or filetype == "product":
             productPaths = self.getExportProductBasePaths()

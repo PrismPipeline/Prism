@@ -40,6 +40,10 @@ import sys
 import copy
 import re
 import time
+import json
+import tokenize
+import io
+import html
 from typing import Optional, Dict, List, Any, Union
 
 from qtpy.QtCore import *
@@ -50,6 +54,1081 @@ from PrismUtils import PrismWidgets
 from PrismUtils.Decorators import err_catcher
 
 from UserInterfacesPrism import CreateProject_ui
+
+
+class SanityCheckSettings(QWidget):
+    """External Python is imported only on explicit reload."""
+
+    def __init__(self, core, projectPath=None, parent=None):
+        super(SanityCheckSettings, self).__init__(parent)
+        self.core = core
+        self.projectPath = projectPath
+        self.projectConfig = getattr(parent, "projectConfig", None)
+        self.editors = {}
+        self.settings = {}
+        layout = QVBoxLayout(self)
+        self.enabled = QCheckBox("Enable Sanity Checks before publishing")
+        self.enabled.setToolTip(
+            "Run the framework before every State Manager publish. Individual-state execution "
+            "uses the existing state checks. Disable to keep the legacy publish checks.")
+        layout.addWidget(self.enabled)
+        self.settingsPanel = QWidget()
+        layout.addWidget(self.settingsPanel)
+        layout = QVBoxLayout(self.settingsPanel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.allowFailedChecks = QCheckBox("Allow to continue with failed checks")
+        self.allowFailedChecks.setToolTip(
+            "Allow publishing despite failed checks with error severity. "
+            "Check execution, discovery and configuration errors still block publishing.")
+        self.pauseWarnings = QCheckBox("Pause when warnings are found")
+        self.pauseWarnings.setToolTip(
+            "Pause publishing to review and acknowledge non-blocking warning or failed-check findings. "
+            "Headless publishing stops when acknowledgement is needed. "
+            "Disable to continue automatically when no blocking errors remain.")
+        layout.addWidget(self.allowFailedChecks)
+        layout.addWidget(self.pauseWarnings)
+        pathsHeader = QHBoxLayout()
+        pathsHeader.addWidget(QLabel("Additional Sanity Check search paths:"))
+        pathsHeader.addStretch()
+        self.b_addPath = self.toolButton("add.png", "Add sanity check search path...", self.addDirectory)
+        self.b_removePath = self.toolButton("remove.png", "Remove selected search paths", self.removeDirectories)
+        self.b_reload = self.toolButton("refresh.png", "Reload sanity checks", self.reloadChecks)
+        for button in (self.b_addPath, self.b_removePath, self.b_reload):
+            pathsHeader.addWidget(button)
+        layout.addLayout(pathsHeader)
+        self.paths = QListWidget()
+        self.paths.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.paths.setDragDropMode(QAbstractItemView.InternalMove)
+        self.paths.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.paths.customContextMenuRequested.connect(self.pathsRightClicked)
+        self.paths.itemSelectionChanged.connect(
+            lambda: self.b_removePath.setEnabled(bool(self.paths.selectedItems())))
+        self.paths.setMaximumHeight(110)
+        self.b_removePath.setEnabled(False)
+        layout.addWidget(self.paths)
+        self.l_checksTitle = QLabel("Registered Sanity Checks:")
+        checksHeader = QHBoxLayout()
+        checksHeader.addWidget(self.l_checksTitle)
+        checksHeader.addStretch()
+        self.b_addCheck = self.toolButton("add.png", "Add custom sanity check...", self.addCustomCheck)
+        checksHeader.addWidget(self.b_addCheck)
+        self.checks = QTreeWidget()
+        self.checks.setHeaderLabels(["Enabled", "Name", "Severity", "Options", "Source", "Edit"])
+        self.checks.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.checks.customContextMenuRequested.connect(self.checksRightClicked)
+        self.checks.setRootIsDecorated(False)
+        self.checks.setColumnWidth(0, 65)
+        self.checks.setColumnWidth(1, 260)
+        self.checks.setColumnWidth(2, 135)
+        self.checks.setColumnWidth(3, 65)
+        self.checks.setColumnWidth(5, 45)
+        self.checks.header().setStretchLastSection(False)
+        self.checks.header().setSectionResizeMode(4, QHeaderView.Stretch)
+        layout.addLayout(checksHeader)
+        layout.addWidget(self.checks)
+        self.errors = QLabel()
+        self.errors.setWordWrap(True)
+        layout.addWidget(self.errors)
+        self.enabled.toggled.connect(self.settingsPanel.setEnabled)
+        self.settingsPanel.setEnabled(self.enabled.isChecked())
+
+    def toolButton(self, icon, tooltip, callback):
+        button = QToolButton()
+        button.setFocusPolicy(Qt.NoFocus)
+        button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        button.setToolTip(tooltip)
+        path = os.path.join(self.core.prismRoot, "Scripts", "UserInterfacesPrism", icon)
+        button.setIcon(self.core.media.getColoredIcon(path))
+        button.clicked.connect(callback)
+        return button
+
+    def projectCheckPath(self):
+        from PrismUtils.SanityChecks import SanityChecks
+
+        if not self.projectPath:
+            return ""
+        return SanityChecks(self.core).getProjectCheckPath(self.projectPath, self.projectConfig)
+
+    def resolvePath(self, path):
+        path = os.path.expanduser(os.path.expandvars(path))
+        if not os.path.isabs(path) and self.projectPath:
+            path = os.path.join(self.projectPath, path)
+        return os.path.normcase(os.path.realpath(path)) if os.path.isabs(path) else os.path.normcase(os.path.normpath(path))
+
+    def addSearchPath(self, path):
+        resolved = self.resolvePath(path)
+        for index in range(self.paths.count()):
+            if self.resolvePath(self.paths.item(index).text()) == resolved:
+                return
+        item = QListWidgetItem(path, self.paths)
+        item.setToolTip(resolved)
+        item.setFlags(item.flags() | Qt.ItemIsEditable)
+
+    def addDirectory(self):
+        path = QFileDialog.getExistingDirectory(self, "Trusted sanity check directory", self.projectPath or "")
+        if path:
+            self.addSearchPath(path)
+
+    def removeDirectories(self):
+        for item in self.paths.selectedItems():
+            self.paths.takeItem(self.paths.row(item))
+
+    def createPathsMenu(self):
+        menu = QMenu(self)
+        for text, button, callback in (
+            ("Add...", self.b_addPath, self.addDirectory),
+            ("Remove Selected", self.b_removePath, self.removeDirectories),
+            ("Reload Checks", self.b_reload, self.reloadChecks),
+        ):
+            action = menu.addAction(button.icon(), text)
+            action.setToolTip(button.toolTip())
+            action.setEnabled(button.isEnabled())
+            action.triggered.connect(callback)
+        return menu
+
+    def pathsRightClicked(self, pos):
+        item = self.paths.itemAt(pos)
+        if item and not item.isSelected():
+            self.paths.setCurrentItem(item)
+        menu = self.createPathsMenu()
+        menu.exec_(self.paths.viewport().mapToGlobal(pos))
+
+    def loadSettings(self, settings):
+        from PrismUtils.SanityChecks import SanityChecks, validateSanitySettings
+
+        self.settings = copy.deepcopy(settings)
+        try:
+            validateSanitySettings(settings)
+        except ValueError as error:
+            self.errors.setText(str(error))
+            self.setEnabled(False)
+            return
+        self.setEnabled(True)
+        self.enabled.setChecked(settings.get("enabled", False))
+        self.settingsPanel.setEnabled(self.enabled.isChecked())
+        self.allowFailedChecks.setChecked(not settings.get("blockErrors", True))
+        self.pauseWarnings.setChecked(settings.get("warningPolicy", "acknowledge") == "acknowledge")
+        self.paths.clear()
+        default_path = self.projectCheckPath()
+        paths = settings.get("searchPaths")
+        if paths is None:
+            paths = [os.path.relpath(default_path, self.projectPath)] if default_path else []
+        for path in paths:
+            self.addSearchPath(path)
+        registry = SanityChecks(self.core).discoverValidators(dict(settings, searchPaths=[]), self.projectPath, self.projectConfig)
+        self.populateChecks(registry, settings)
+
+    def populateChecks(self, registry, settings):
+        self.registry = registry
+        self.checks.clear()
+        configs = settings.get("checks", {})
+        for check_id in sorted(set(registry.validators) | set(configs)):
+            validator = registry.validators.get(check_id)
+            config = configs.get(check_id, {})
+            item = QTreeWidgetItem(self.checks)
+            item.setText(1, "%s" % (validator.label if validator else "Unavailable / not loaded"))
+            item.setData(0, Qt.UserRole, check_id)
+            item.setCheckState(0, Qt.Checked if config.get("enabled", validator.enabled if validator else True) else Qt.Unchecked)
+            severity = QComboBox()
+            defaultSeverity = validator.severity if validator else "error"
+            for value in ("info", "warning", "error"):
+                severity.addItem(value.title(), value)
+            severity.setCurrentIndex(severity.findData(config.get("severity", defaultSeverity)))
+            severity.setToolTip("Override the severity of failed findings. Framework errors always block publishing.")
+            self.checks.setItemWidget(item, 2, severity)
+            if validator:
+                item.setToolTip(1, "%s\n%s\nApplications: %s\nScopes: %s" % (
+                    check_id, validator.description, ", ".join(validator.applications) or "All", ", ".join(validator.scopes)))
+
+            item.setText(4, registry.sources.get(check_id, "Reload checks to discover this source"))
+            item.setToolTip(4, item.text(4))
+            item.setData(3, Qt.UserRole, copy.deepcopy(config.get("options", {})))
+            if validator and validator.options:
+                options = self.toolButton("configure.png", "Edit sanity check JSON options...",
+                                          lambda checked=False, row=item: self.editOptions(row))
+                self.checks.setItemWidget(item, 3, options)
+                item.setToolTip(3, "Defaults: " + json.dumps(validator.options))
+            source = registry.sources.get(check_id, "")
+            if os.path.isabs(source) and source.lower().endswith(".py"):
+                edit = self.toolButton("edit.png", "Edit sanity check Python file...",
+                                       lambda checked=False, path=source: self.editCheck(path))
+                self.checks.setItemWidget(item, 5, edit)
+        self.errors.setText("\n".join(result.message for result in registry.errors))
+
+    def editOptions(self, item):
+        validator = self.registry.validators.get(item.data(0, Qt.UserRole))
+        if not validator or not validator.options:
+            return
+        dialog = SanityCheckOptionsDialog(self.core, validator, item.data(3, Qt.UserRole), self)
+        if dialog.exec_() == QDialog.Accepted:
+            item.setData(3, Qt.UserRole, dialog.options)
+
+    def createChecksMenu(self, item):
+        menu = QMenu(self)
+        check_id = item.data(0, Qt.UserRole) if item else None
+        source = self.registry.sources.get(check_id, "")
+        if os.path.isabs(source) and source.lower().endswith(".py"):
+            action = menu.addAction("Open in File Explorer")
+            action.triggered.connect(lambda: self.core.openFolder(source))
+        return menu
+
+    def checksRightClicked(self, pos):
+        item = self.checks.itemAt(pos)
+        if item:
+            self.checks.setCurrentItem(item)
+        menu = self.createChecksMenu(item)
+        if not menu.isEmpty():
+            menu.exec_(self.checks.viewport().mapToGlobal(pos))
+
+    def getSettings(self):
+        from PrismUtils.SanityChecks import validateSanitySettings
+
+        if not self.isEnabled():
+            validateSanitySettings(self.settings)
+        settings = copy.deepcopy(self.settings)
+        settings.update(schemaVersion=1, enabled=self.enabled.isChecked(),
+                        blockErrors=not self.allowFailedChecks.isChecked(),
+                        warningPolicy="acknowledge" if self.pauseWarnings.isChecked() else "continue",
+                        searchPaths=[self.paths.item(index).text().strip() for index in range(self.paths.count())])
+        configs = settings.setdefault("checks", {})
+        for index in range(self.checks.topLevelItemCount()):
+            item = self.checks.topLevelItem(index)
+            check_id = item.data(0, Qt.UserRole)
+            config = configs.setdefault(check_id, {})
+            config["enabled"] = item.checkState(0) == Qt.Checked
+            config["severity"] = self.checks.itemWidget(item, 2).currentData()
+            config["options"] = copy.deepcopy(item.data(3, Qt.UserRole))
+            validator = self.registry.validators.get(check_id)
+            if validator:
+                config["applications"] = list(validator.applications)
+                if not isinstance(config["options"], dict):
+                    raise ValueError("%s: options must be a JSON object." % check_id)
+                validator.validate_options(config["options"])
+        return validateSanitySettings(settings)
+
+    def reloadChecks(self):
+        from PrismUtils.SanityChecks import SanityChecks
+
+        try:
+            settings = self.getSettings()
+        except ValueError as error:
+            self.core.popup(str(error))
+            return
+
+        registry = SanityChecks(self.core).discoverValidators(settings, self.projectPath, self.projectConfig)
+        self.settings = settings
+        self.populateChecks(registry, settings)
+
+    def addCustomCheck(self):
+        path = self.projectCheckPath()
+        if not path:
+            self.core.popup("Save the project before creating a project sanity check.")
+            return
+        dialog = PrismWidgets.CreateItem(core=self.core, showType=False, valueRequired=True, validate=False)
+        self.core.parentWindow(dialog, parent=self)
+        dialog.setWindowTitle("Create Sanity Check")
+        dialog.l_item.setText("Check Name:")
+        dialog.buttonBox.buttons()[0].setText("Create")
+        dialog.e_item.setFocus()
+        if dialog.exec_():
+            self.createCustomCheck(dialog.e_item.text())
+
+    def createCustomCheck(self, name):
+        path = self.projectCheckPath()
+        if not path:
+            self.core.popup("Save the project before creating a project sanity check.")
+            return
+        try:
+            self.getSettings()
+        except ValueError as error:
+            self.core.popup(str(error))
+            return
+        name = name.strip()
+        slug = re.sub(r"[^a-zA-Z0-9]+", "_", name).strip("_").lower()
+        if not slug:
+            self.core.popup("Enter a check name containing letters or numbers.")
+            return
+        check_id = "project." + slug
+        if check_id in self.registry.validators or check_id in self.settings.get("checks", {}):
+            self.core.popup("A sanity check with this ID already exists:\n%s" % check_id)
+            return
+        filename = os.path.join(path, "validate_%s.py" % slug)
+        class_name = "Validate" + "".join(part.capitalize() for part in slug.split("_"))
+        content = (
+            "from PrismUtils.SanityChecks import Validator, ValidationResult\n\n\n"
+            "class %s(Validator):\n"
+            "    id = %r\n"
+            "    label = %r\n"
+            "    order = 60\n\n"
+            "    def validate(self, context):\n"
+            "        return ValidationResult(\n"
+            "            \"skipped\", \"This check has not been implemented yet.\"\n"
+            "        )\n"
+        ) % (class_name, check_id, name)
+        try:
+            os.makedirs(path, exist_ok=True)
+            with open(filename, "x", encoding="utf-8") as stream:
+                stream.write(content)
+        except OSError as error:
+            self.core.popup("Failed to create sanity check:\n\n%s\n\n%s" % (filename, error))
+            return
+        self.addSearchPath(os.path.relpath(path, self.projectPath))
+        self.reloadChecks()
+        self.editCheck(filename)
+        return filename
+
+    def editCheck(self, filepath):
+        key = os.path.normcase(os.path.realpath(filepath))
+        editor = self.editors.get(key)
+        if editor:
+            editor.show()
+            editor.raise_()
+            editor.activateWindow()
+            return editor
+        try:
+            editor = SanityCheckEditor(self.core, filepath, self)
+        except (OSError, UnicodeError, SyntaxError, LookupError) as error:
+            self.core.popup("Failed to read sanity check:\n\n%s\n\n%s" % (filepath, error))
+            return
+        editor.saved.connect(self.reloadChecks)
+        editor.finished.connect(lambda result: self.editors.pop(key, None))
+        self.editors[key] = editor
+        editor.show()
+        return editor
+
+
+class SanityCheckOptionsDialog(QDialog):
+    def __init__(self, core, validator, options, parent=None):
+        super(SanityCheckOptionsDialog, self).__init__(parent)
+        self.core = core
+        self.validator = validator
+        self.options = copy.deepcopy(options)
+        self.setWindowTitle("Sanity Check Options - " + validator.label)
+        self.resize(560, 400)
+        layout = QVBoxLayout(self)
+        description = QLabel("Edit the JSON options for this check. Missing keys use the check defaults.")
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        self.code = QPlainTextEdit()
+        self.code.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        effective = copy.deepcopy(validator.options)
+        effective.update(options)
+        self.code.setPlainText(json.dumps(effective, indent=4))
+        layout.addWidget(self.code)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def accept(self):
+        try:
+            options = json.loads(self.code.toPlainText())
+            if not isinstance(options, dict):
+                self.core.popup("Check options must be a JSON object.")
+                return
+            self.validator.validate_options(options)
+        except ValueError as error:
+            self.core.popup("Invalid sanity check options:\n\n%s" % error)
+            return
+        self.options = options
+        super(SanityCheckOptionsDialog, self).accept()
+
+
+class SanityCheckEditor(QDialog):
+    saved = Signal()
+
+    def __init__(self, core, filepath, parent=None):
+        super(SanityCheckEditor, self).__init__(parent)
+        self.core = core
+        self.filepath = filepath
+        with tokenize.open(filepath) as stream:
+            self.encoding = stream.encoding
+            self.originalText = stream.read()
+
+        self.setWindowTitle("Edit Sanity Check - " + os.path.basename(filepath))
+        self.resize(850, 650)
+        layout = QVBoxLayout(self)
+        label = QLabel(filepath)
+        label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        label.setWordWrap(True)
+        header = QHBoxLayout()
+        header.addWidget(label, 1)
+        self.examplesButton = QPushButton("Load Example")
+        self.examplesButton.setToolTip("Replace the editor contents with an example. Save to update the check file.")
+        self.examplesMenu = QMenu(self.examplesButton)
+        for name in ("Minimal", "Check object exists", "Extensive"):
+            action = self.examplesMenu.addAction(name)
+            action.triggered.connect(lambda checked=False, example=name: self.loadExample(example))
+        self.examplesButton.setMenu(self.examplesMenu)
+        header.addWidget(self.examplesButton, 0, Qt.AlignTop)
+        layout.addLayout(header)
+        self.code = QPlainTextEdit()
+        self.code.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self.code.setPlainText(self.originalText)
+        self.highlighter = self.core.pythonHighlighter(self.code.document())
+        layout.addWidget(self.code)
+        buttons = QDialogButtonBox()
+        self.saveButton = buttons.addButton("Save", QDialogButtonBox.ActionRole)
+        self.saveButton.clicked.connect(self.save)
+        buttons.addButton(QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.core.callback(name="onSanityCheckEditorOpen", args=[self])
+
+    def loadExample(self, name):
+        if self.code.toPlainText() != self.originalText:
+            result = self.core.popupQuestion(
+                "Replace your unsaved changes with this example?",
+                buttons=["Replace", "Cancel"], default="Cancel", escapeButton="Cancel")
+            if result != "Replace":
+                return
+        source = self.exampleSource(name)
+        if source is None:
+            return
+        cursor = self.code.textCursor()
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.Document)
+        cursor.insertText(source)
+        cursor.endEditBlock()
+        self.code.setTextCursor(cursor)
+
+    def exampleSource(self, name):
+        slug = re.sub(r"[^a-zA-Z0-9]+", "_", os.path.splitext(os.path.basename(self.filepath))[0])
+        if slug.startswith("validate_"):
+            slug = slug[len("validate_"):]
+        slug = slug.strip("_").lower() or "custom_check"
+        className = "Validate" + "".join(part.capitalize() for part in slug.split("_"))
+        checkId, label = "project." + slug, slug.replace("_", " ").title()
+        try:
+            tree = ast.parse(self.originalText)
+        except SyntaxError as error:
+            self.core.popup("Cannot load an example from this check file:\n\n%s" % error)
+            return
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and any(
+                isinstance(base, ast.Name) and base.id == "Validator" or
+                isinstance(base, ast.Attribute) and base.attr == "Validator"
+                for base in node.bases
+            ):
+                className = node.name
+                for statement in node.body:
+                    if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Constant):
+                        for target in statement.targets:
+                            if isinstance(target, ast.Name) and isinstance(statement.value.value, str):
+                                if target.id == "id":
+                                    checkId = statement.value.value
+                                elif target.id == "label":
+                                    label = statement.value.value
+                break
+        imports = "from PrismUtils.SanityChecks import Validator, ValidationResult"
+        prefix = ""
+        if name == "Minimal":
+            body = (
+                '    def validate(self, context):\n'
+                '        # Replace this with your read-only validation.\n'
+                '        return ValidationResult("skipped", "This check has not been implemented yet.")\n'
+            )
+        elif name == "Check object exists":
+            body = (
+                '    applications = ("Maya", "Houdini", "Blender")\n'
+                '    options = {"objectName": "example_object"}\n\n'
+                '    def validate(self, context):\n'
+                '        name = context.data["options"]["objectName"].strip()\n'
+                '        if not name:\n'
+                '            return ValidationResult("error", "Configure a non-empty objectName option.")\n'
+                '        app = context.core.appPlugin.pluginName\n'
+                '        if app == "Maya":\n'
+                '            import maya.cmds as cmds\n'
+                '            exists = cmds.objExists(name)\n'
+                '        elif app == "Houdini":\n'
+                '            import hou\n'
+                '            exists = hou.node(name) is not None\n'
+                '        elif app == "Blender":\n'
+                '            import bpy\n'
+                '            exists = bpy.data.objects.get(name) is not None\n'
+                '        else:\n'
+                '            return ValidationResult("skipped", "This application is not supported.")\n'
+                '        return ValidationResult(\n'
+                '            "passed" if exists else "failed",\n'
+                '            "Object exists." if exists else "Required object was not found.",\n'
+                '            details={"objectName": name, "application": app}, instance_label=name,\n'
+                '        )\n'
+            )
+        elif name == "Extensive":
+            imports += ", FixAction\nimport math"
+            actionClass = className + "FPSAction"
+            prefix = (
+                'class %s(FixAction):\n'
+                '    id = "set_fps"\n'
+                '    label = "Set scene FPS"\n\n'
+                '    def execute(self, context, result):\n'
+                '        context.core.appPlugin.setFPS(context.core, result.details["expected"])\n\n\n'
+            ) % actionClass
+            body = (
+                '    description = "Compare scene FPS with a configurable target and offer an explicit repair."\n'
+                '    severity = "error"\n'
+                '    scopes = ("scene",)\n'
+                '    options = {"expectedFPS": 24.0, "tolerance": 0.001}\n'
+                '    actions = (%s(),)\n\n'
+                '    def validate(self, context):\n'
+                '        core = context.core\n'
+                '        if not getattr(core.appPlugin, "hasFrameRange", True):\n'
+                '            return ValidationResult("skipped", "This application does not support scene FPS.")\n'
+                '        options = context.data["options"]\n'
+                '        expected, tolerance = options["expectedFPS"], options["tolerance"]\n'
+                '        if not math.isfinite(expected) or expected <= 0 or not math.isfinite(tolerance) or tolerance < 0:\n'
+                '            return ValidationResult("error", "Expected FPS must be positive and tolerance non-negative.")\n'
+                '        current = core.getFPS()\n'
+                '        if current is None or not math.isfinite(float(current)):\n'
+                '            return ValidationResult("error", "Unable to read valid scene FPS.")\n'
+                '        details = {"current": current, "expected": expected, "scene": context.scene.get("path")}\n'
+                '        if abs(float(current) - expected) <= tolerance:\n'
+                '            return ValidationResult("passed", "Scene FPS matches the target.", details=details)\n'
+                '        actions = ["set_fps"] if callable(getattr(core.appPlugin, "setFPS", None)) else []\n'
+                '        return ValidationResult(\n'
+                '            "failed", "Scene FPS does not match the target.",\n'
+                '            details=details, actions=actions,\n'
+                '        )\n'
+            ) % actionClass
+        else:
+            self.core.popup("Unknown sanity check example: %s" % name)
+            return
+        return ("%s\n\n\n%sclass %s(Validator):\n    id = %r\n    label = %r\n    order = 60\n\n%s"
+                % (imports, prefix, className, checkId, label, body))
+
+    def save(self):
+        text = self.code.toPlainText()
+        try:
+            with tokenize.open(self.filepath) as stream:
+                if stream.read() != self.originalText:
+                    self.core.popup("The sanity check file changed outside this editor. Reopen it before saving.")
+                    return False
+            encoding, _ = tokenize.detect_encoding(io.BytesIO(text.encode("utf-8")).readline)
+            if encoding == "utf-8" and self.encoding == "utf-8-sig":
+                encoding = self.encoding
+            data = text.encode(encoding)
+            compile(data, self.filepath, "exec")
+        except (OSError, SyntaxError, ValueError, UnicodeError, LookupError) as error:
+            self.core.popup("Cannot save sanity check:\n\n%s" % error)
+            return False
+
+        file = QSaveFile(self.filepath)
+        if not file.open(QIODevice.WriteOnly):
+            self.core.popup("Failed to save sanity check:\n\n%s" % file.errorString())
+            return False
+
+        if file.write(data) != len(data):
+            error = file.errorString()
+            file.cancelWriting()
+            self.core.popup("Failed to save sanity check:\n\n%s" % error)
+            return False
+
+        if not file.commit():
+            self.core.popup("Failed to save sanity check:\n\n%s" % file.errorString())
+            return False
+
+        self.originalText = text
+        self.encoding = encoding
+        self.saved.emit()
+        return True
+
+    def reject(self):
+        if self.code.toPlainText() != self.originalText:
+            result = self.core.popupQuestion("Save changes to this sanity check?",
+                                            buttons=["Save", "Discard", "Cancel"],
+                                            default="Cancel", escapeButton="Cancel")
+            if result == "Save":
+                if not self.save():
+                    return
+            elif result != "Discard":
+                return
+        super(SanityCheckEditor, self).reject()
+
+
+class SanityValidationDialog(QDialog):
+    def __init__(self, core, origin=None, targets=None, trigger="manual", legacy=None, autoStart=True):
+        super(SanityValidationDialog, self).__init__(getattr(core, "messageParent", None))
+        self.core = core
+        self.origin = origin
+        self.targets = targets
+        self.trigger = trigger
+        self.legacy = legacy
+        self.runner = None
+        self.context = None
+        self.iterator = None
+        self.publishPopup = None
+        self.setWindowTitle("Sanity Checks")
+        self.resize(980, 620)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 16)
+        layout.setSpacing(12)
+        self.progress = QLabel("Ready to validate.")
+        self.hidePassed = QCheckBox("Hide passed and skipped checks")
+        self.hidePassed.setChecked(False)
+        self.hidePassed.toggled.connect(self.filterResults)
+        self.splitter = QSplitter(Qt.Horizontal)
+        tablePanel = QWidget()
+        tableLayout = QVBoxLayout(tablePanel)
+        tableLayout.setContentsMargins(0, 0, 0, 0)
+        tableLayout.addWidget(QLabel("Sanity Checks"))
+        self.results = QTreeWidget()
+        self.results.setHeaderLabels(["Status", "Check"])
+        self.results.setRootIsDecorated(False)
+        self.results.setUniformRowHeights(True)
+        self.results.setStyleSheet("QTreeView::item { padding: 7px 4px; }")
+        self.results.setColumnWidth(0, 60)
+        self.results.header().setSectionResizeMode(0, QHeaderView.Fixed)
+        self.results.currentItemChanged.connect(self.showDetails)
+        self.results.itemSelectionChanged.connect(lambda: self.showDetails(self.results.currentItem()))
+        self.results.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.results.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.results.customContextMenuRequested.connect(self.resultsRightClicked)
+        tableLayout.addWidget(self.results, 1)
+        self.splitter.addWidget(tablePanel)
+        detailsPanel = QWidget()
+        detailsLayout = QVBoxLayout(detailsPanel)
+        detailsLayout.setContentsMargins(8, 0, 0, 0)
+        detailsLayout.addWidget(QLabel("Check details"))
+        self.details = QTextBrowser()
+        self.details.setOpenLinks(False)
+        detailsLayout.addWidget(self.details, 1)
+        actions = QHBoxLayout()
+        self.action = QComboBox()
+        self.repair = QPushButton("Run Action")
+        self.repair.clicked.connect(self.runAction)
+        self.reveal = QPushButton("Reveal File")
+        self.reveal.clicked.connect(self.revealFile)
+        self.select = QPushButton("Select Object")
+        self.select.clicked.connect(self.selectObject)
+        for widget in (self.action, self.repair, self.reveal, self.select):
+            actions.addWidget(widget)
+        self.splitter.addWidget(detailsPanel)
+        self.splitter.setSizes([400, 540])
+        layout.addWidget(self.splitter, 1)
+        controls = QHBoxLayout()
+        controls.addWidget(self.hidePassed)
+        controls.addStretch()
+        controls.addLayout(actions)
+        layout.addLayout(controls)
+        self.summary = QLabel("Passed: 0   Failed: 0")
+        summaryLayout = QVBoxLayout()
+        summaryLayout.addWidget(self.progress)
+        summaryLayout.addWidget(self.summary)
+        layout.addLayout(summaryLayout)
+        buttons = QHBoxLayout()
+        self.rerun = QPushButton("Run Checks")
+        self.rerun.clicked.connect(self.start)
+        self.fixAll = QPushButton("Fix All (0)")
+        self.fixAll.setToolTip("No failed checks with repair actions.")
+        self.fixAll.clicked.connect(self.fixAllChecks)
+        buttons.addWidget(self.rerun)
+        buttons.addWidget(self.fixAll)
+        buttons.addStretch()
+        self.proceed = QPushButton("Continue Publish" if trigger == "publish" else "Continue Execution")
+        self.proceed.setVisible(trigger != "manual")
+        self.proceed.setEnabled(False)
+        self.proceed.clicked.connect(self.accept)
+        self.cancel = QPushButton("Close")
+        self.cancel.clicked.connect(self.reject)
+        for widget in (self.proceed, self.cancel):
+            buttons.addWidget(widget)
+        layout.addLayout(buttons)
+        for button, icon in ((self.rerun, "play.png"), (self.fixAll, "tool_on.png"),
+                             (self.proceed, "check.png"),
+                             (self.repair, "tool_on.png"), (self.reveal, "folder.png"),
+                             (self.select, "items.png")):
+            button.setIcon(self.core.media.getColoredIcon(
+                os.path.join(self.core.prismRoot, "Scripts", "UserInterfacesPrism", icon)))
+        for button in (self.repair, self.reveal, self.select, self.fixAll):
+            button.setEnabled(False)
+        self.updateDetailActions()
+        self.statusIcons = {}
+        for status, color, symbol in (("passed", "#46b881", "\u2713"), ("failed", "#e56767", "!"),
+                                      ("error", "#e56767", "!"), ("skipped", "#8a96a3", "-"),
+                                      ("pending", "#8a96a3", "\u00b7")):
+            pixmap = QPixmap(22, 22)
+            pixmap.fill(Qt.transparent)
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(2, 2, 18, 18)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(pixmap.rect(), Qt.AlignCenter, symbol)
+            painter.end()
+            self.statusIcons[status] = QIcon(pixmap)
+        self.timer = QTimer(self)
+        self.timer.setInterval(10)
+        self.timer.timeout.connect(self.step)
+        if trigger != "manual" and autoStart:
+            self.start()
+        elif trigger == "manual":
+            self.showPendingChecks()
+
+    def execPublish(self):
+        loop = QEventLoop(self)
+        self.finished.connect(loop.quit)
+        self.setWindowModality(Qt.ApplicationModal)
+        self.publishPopup = self.core.waitPopup(
+            self.core, "Running sanity checks - please wait...", parent=self.origin, allowCancel=True)
+        if self.origin is not None:
+            self.origin.pubMsg = self.publishPopup
+        self.publishPopup.createPopup()
+        if self.publishPopup.msg:
+            self.publishPopup.msg.setWindowModality(Qt.ApplicationModal)
+        self.publishPopup.canceled.connect(self.reject)
+        try:
+            with self.publishPopup as popup:
+                try:
+                    if popup.isCanceled:
+                        self.reject()
+                    else:
+                        if popup.msg:
+                            button = QPushButton("Open Sanity Checks", popup.msg)
+                            button.setIcon(self.rerun.icon())
+                            button.setToolTip("Open the live sanity check results without restarting validation.")
+                            button.clicked.connect(self.showPublishDetails)
+                            layout = popup.msg.layout()
+                            layout.addWidget(button, layout.rowCount(), 0, 1, layout.columnCount())
+                        QTimer.singleShot(0, self.start)
+                        loop.exec_()
+                finally:
+                    popup.canceled.disconnect(self.reject)
+        finally:
+            self.finished.disconnect(loop.quit)
+        return self.result()
+
+    def showPublishDetails(self):
+        if self.publishPopup and self.publishPopup.msg:
+            self.publishPopup.msg.hide()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def showPendingChecks(self):
+        from PrismUtils.SanityChecks import ValidationRunner, ValidationRegistry
+
+        try:
+            settings = self.core.sanities.getValidationSettings()
+            registry = self.core.sanities.discoverValidators(settings)
+        except Exception as error:
+            registry = ValidationRegistry()
+            registry.error("Unable to discover sanity checks.", details=str(error))
+        self.runner = ValidationRunner(registry)
+        self.resultCount = 0
+        self.addPendingResults()
+        self.appendResults()
+
+    def addPendingResults(self):
+        from PrismUtils.SanityChecks import ValidationResult
+
+        existing = {result.validator_id for result in self.runner.report.results}
+        for validator in sorted(self.runner.registry.validators.values(), key=lambda check: (check.order, check.id)):
+            if validator.id not in existing:
+                self.runner.report.results.append(ValidationResult(
+                    "pending", "This check has not run yet.", validator_id=validator.id,
+                    source=self.runner.registry.sources[validator.id]))
+
+    def start(self, check_ids=None):
+        check_ids = set(check_ids) if check_ids else None
+        retained = []
+        if check_ids and self.runner and self.context and (
+                self.core.prismIni == self.projectConfig and
+                self.core.getCurrentFileName() == self.context.scene.get("path")):
+            retained = [result for result in self.runner.report.results
+                        if result.validator_id and result.validator_id not in check_ids]
+        elif check_ids and self.runner and self.context is None:
+            retained = [result for result in self.runner.report.results
+                        if result.validator_id and result.validator_id not in check_ids]
+        elif check_ids:
+            check_ids = None
+        self.timer.stop()
+        self.core.sanities.lastReport = None
+        self.proceed.setEnabled(False)
+        self.repair.setEnabled(False)
+        self.reveal.setEnabled(False)
+        self.select.setEnabled(False)
+        self.updateDetailActions()
+        self.rerun.setEnabled(False)
+        self.fixAll.setEnabled(False)
+        self.fixAll.setText("Fix All (0)")
+        self.fixAll.setToolTip("No failed checks with repair actions.")
+        self.summary.setText("Passed: 0   Failed: 0")
+        self.cancel.setText("Cancel")
+        self.progress.setText("Preparing validation...")
+        self.progress.setStyleSheet("")
+        self.results.clear()
+        self.resultCount = 0
+        self.resultGroups = {}
+        self.details.clear()
+        self.projectConfig = self.core.prismIni
+        self.runner, self.context = self.core.sanities.prepareValidation(
+            origin=self.origin, targets=self.targets, trigger=self.trigger, legacy=self.legacy)
+        self.runner.report.results.extend(retained)
+        self.addPendingResults()
+        self.selectedCheckIds = check_ids
+        self.pendingResults = [result for result in self.runner.report.results if result.status == "pending"]
+        self.runner.report.results = [result for result in self.runner.report.results if result.status != "pending"]
+        self.iterator = self.runner.iterate(self.context, validator_ids=check_ids)
+        for result in self.pendingResults:
+            self.addResultItem(result)
+        self.appendResults()
+        self.timer.start()
+
+    def step(self):
+        if self.core.prismIni != self.projectConfig or (
+                "path" in self.context.scene and self.core.getCurrentFileName() != self.context.scene["path"]):
+            self.context.cancelled = True
+        try:
+            next(self.iterator)
+            self.appendResults()
+            self.progress.setText("Checking: %s (%s results)" %
+                                  (self.runner.current_check, len(self.runner.report.results)))
+            if self.publishPopup and self.publishPopup.msg:
+                self.publishPopup.msg.setText("Running sanity checks: %s - please wait..." %
+                                              self.runner.current_check)
+        except StopIteration:
+            self.timer.stop()
+            report = self.runner.report
+            completed = {result.validator_id for result in report.results}
+            report.results.extend(result for result in self.pendingResults if result.validator_id not in completed)
+            report.complete = report.complete and not any(result.status == "pending" for result in report.results)
+            self.core.sanities.lastReport = report
+            self.rerun.setEnabled(True)
+            self.rerun.setText("Run Again")
+            self.cancel.setText("Close")
+            self.progress.setText("Validation cancelled." if report.cancelled else
+                                  "Validation passed." if report.passed else
+                                  "Validation completed with issues." if report.has_issues else
+                                  "Some checks have not run yet.")
+            color = "#8a96a3" if report.cancelled else "#e56767" if report.has_issues else "#46b881" if report.passed else "#8a96a3"
+            self.progress.setStyleSheet("font-weight: bold; color: %s;" % color)
+            self.appendResults()
+            self.showDetails(self.results.currentItem())
+            self.proceed.setEnabled(report.can_continue(self.context.settings))
+            autoContinue = report.can_continue(self.context.settings) and (
+                not report.requires_acknowledgement or self.context.settings.get("warningPolicy") == "continue")
+            if self.trigger == "publish" and not autoContinue:
+                self.showPublishDetails()
+            if self.trigger != "manual" and autoContinue:
+                self.accept()
+
+    def appendResults(self):
+        for result in self.runner.report.results[self.resultCount:]:
+            self.addResultItem(result)
+        self.resultCount = len(self.runner.report.results)
+        self.filterResults()
+        self.updateSummary()
+
+    def addResultItem(self, result):
+        validator = self.runner.registry.validators.get(result.validator_id)
+        label = validator.label if validator else "Validation setup"
+        item = None
+        insertIndex = self.results.topLevelItemCount()
+        key = self.resultSortKey(result)
+        for index in range(self.results.topLevelItemCount()):
+            existing = self.results.topLevelItem(index)
+            previous = existing.data(0, Qt.UserRole)
+            if previous.status == "pending" and previous.validator_id == result.validator_id:
+                item = existing
+                break
+            if insertIndex == self.results.topLevelItemCount() and self.resultSortKey(previous) > key:
+                insertIndex = index
+        if item is None:
+            item = QTreeWidgetItem(["", label])
+            self.results.insertTopLevelItem(insertIndex, item)
+        item.setData(0, Qt.UserRole, result)
+        item.setIcon(0, self.statusIcons[result.status])
+        item.setToolTip(0, "Not run" if result.status == "pending" else result.status.title())
+        item.setToolTip(1, result.message)
+
+    def resultSortKey(self, result):
+        validator = self.runner.registry.validators.get(result.validator_id)
+        return (validator.order if validator else float("-inf"), result.validator_id or "")
+
+    def filterResults(self):
+        for index in range(self.results.topLevelItemCount()):
+            item = self.results.topLevelItem(index)
+            result = item.data(0, Qt.UserRole)
+            hidden = self.hidePassed.isChecked() and result.status in ("passed", "skipped")
+            item.setHidden(hidden)
+            if hidden and self.results.currentItem() is item:
+                self.results.setCurrentItem(None)
+
+    def repairableResults(self):
+        if not self.runner:
+            return []
+        results = []
+        for result in self.runner.report.results:
+            validator = self.runner.registry.validators.get(result.validator_id)
+            if result.status == "failed" and validator:
+                actions = [action for action in validator.actions if action.id in result.actions]
+                if actions:
+                    results.append((result, actions[0]))
+        return results
+
+    def updateSummary(self):
+        states = {}
+        for result in self.runner.report.results:
+            key = result.validator_id or result.source or result.message
+            states.setdefault(key, []).append(result.status)
+        failed = sum(any(status in ("failed", "error") for status in statuses) for statuses in states.values())
+        passed = sum("passed" in statuses and not any(status in ("failed", "error") for status in statuses)
+                     for statuses in states.values())
+        self.summary.setText("Passed: %s   Failed: %s" % (passed, failed))
+        names = list(dict.fromkeys(self.runner.registry.validators[result.validator_id].label
+                                   for result, action in self.repairableResults()))
+        self.fixAll.setText("Fix All (%s)" % len(names))
+        self.fixAll.setToolTip("Repair these checks and validate again:\n" + "\n".join(names) if names else
+                               "No failed checks with repair actions.")
+        self.fixAll.setEnabled(bool(names) and not self.timer.isActive() and
+                               self.runner.report.complete and not self.runner.report.cancelled)
+
+    def fixAllChecks(self):
+        repairs = self.repairableResults()
+        if not repairs or self.timer.isActive():
+            return
+        self.proceed.setEnabled(False)
+        self.fixAll.setEnabled(False)
+        self.core.sanities.lastReport = None
+        for result, action in repairs:
+            if not self.core.sanities.executeFix(self.runner.registry, self.context, result, action.id):
+                break
+        self.start()
+
+    def showDetails(self, item, previous=None):
+        self.action.clear()
+        selected = self.results.selectedItems()
+        multiple = len(selected) > 1
+        result = item.data(0, Qt.UserRole) if item and not multiple else None
+        if multiple:
+            self.details.setHtml(
+                "<h3>%s checks selected</h3><p>Select a single check to view its details.</p>" % len(selected))
+        elif result is None:
+            self.details.clear()
+        else:
+            color = {"passed": "#46b881", "failed": "#e56767", "error": "#e56767"}.get(result.status, "#8a96a3")
+            sections = ['<p style="color:%s">Status: %s</p>' %
+                        (color, html.escape("Not run" if result.status == "pending" else result.status.title())),
+                        "<h3>%s</h3>" % html.escape(item.text(1)),
+                        "<p>%s</p>" % html.escape(result.message).replace("\n", "<br>")]
+            for label, value in (("Target", result.instance_label or str(result.instance or "")), ("Source", result.source)):
+                if value:
+                    sections.append("<p><b>%s:</b><br>%s</p>" % (label, html.escape(value)))
+            if result.details is not None:
+                details = result.details if isinstance(result.details, str) else json.dumps(result.details, indent=2, default=str)
+                if details:
+                    sections.append("<h4>Details</h4><pre>%s</pre>" % html.escape(details))
+            self.details.setHtml("".join(sections))
+        validator = self.runner.registry.validators.get(result.validator_id) if result and self.runner else None
+        if validator:
+            for action in validator.actions:
+                if action.id in result.actions:
+                    self.action.addItem(action.label, action.id)
+        self.repair.setEnabled(bool(result and result.status == "failed" and self.action.count() > 0 and
+                                    not self.timer.isActive() and not self.runner.report.cancelled))
+        self.reveal.setEnabled(bool(result and self.revealPath(result)))
+        self.select.setEnabled(bool(result and result.instance is not None and
+                                    hasattr(self.core.appPlugin, "selectSanityCheckObjects")))
+        self.updateDetailActions()
+
+    def updateDetailActions(self):
+        for button in (self.repair, self.reveal, self.select):
+            button.setVisible(button.isEnabled())
+        self.action.setEnabled(self.repair.isEnabled())
+        self.action.setVisible(self.repair.isEnabled())
+
+    def revealPath(self, result):
+        if isinstance(result.instance, str) and os.path.isabs(result.instance):
+            return result.instance
+        if isinstance(result.source, str) and os.path.isabs(result.source) and result.source.lower().endswith(".py"):
+            return result.source
+        return ""
+
+    def createResultsMenu(self, items):
+        menu = QMenu(self)
+        if not items:
+            return menu
+        idle = not self.timer.isActive()
+        check_ids = {item.data(0, Qt.UserRole).validator_id for item in items
+                     if item.data(0, Qt.UserRole).validator_id}
+        rerun = menu.addAction(self.rerun.icon(), "Rerun Selected Checks")
+        rerun.setEnabled(idle and bool(check_ids))
+        rerun.triggered.connect(lambda: self.start(check_ids))
+        if len(items) == 1:
+            item = items[0]
+            result = item.data(0, Qt.UserRole)
+            validator = self.runner.registry.validators.get(result.validator_id)
+            if validator and result.status == "failed":
+                for action in validator.actions:
+                    if action.id in result.actions:
+                        entry = menu.addAction(self.repair.icon(), "Run Action: " + action.label)
+                        entry.setEnabled(idle and self.context is not None and not self.runner.report.cancelled)
+                        entry.triggered.connect(lambda checked=False, action_id=action.id, row=item:
+                                                self.runItemAction(row, action_id))
+            path = self.revealPath(result)
+            if path:
+                reveal = menu.addAction(self.reveal.icon(), "Open in File Explorer")
+                reveal.triggered.connect(lambda: self.core.openFolder(path))
+        return menu
+
+    def resultsRightClicked(self, pos):
+        item = self.results.itemAt(pos)
+        if item and not item.isSelected():
+            self.results.setCurrentItem(item)
+        menu = self.createResultsMenu(self.results.selectedItems() if item else [])
+        if not menu.isEmpty():
+            menu.exec_(self.results.viewport().mapToGlobal(pos))
+
+    def runItemAction(self, item, action_id):
+        if self.timer.isActive() or self.context is None:
+            return
+        result = item.data(0, Qt.UserRole)
+        self.proceed.setEnabled(False)
+        self.core.sanities.lastReport = None
+        self.core.sanities.executeFix(self.runner.registry, self.context, result, action_id)
+        self.start()
+
+    def runAction(self):
+        item = self.results.currentItem()
+        if not item:
+            return
+        self.runItemAction(item, self.action.currentData())
+
+    def revealFile(self):
+        item = self.results.currentItem()
+        if item:
+            path = self.revealPath(item.data(0, Qt.UserRole))
+            if path:
+                self.core.openFolder(path)
+
+    def selectObject(self):
+        item = self.results.currentItem()
+        if item:
+            try:
+                self.core.appPlugin.selectSanityCheckObjects(
+                    self.context, [item.data(0, Qt.UserRole).instance])
+            except Exception as error:
+                self.core.popup("Unable to select validation target:\n%s" % error)
+
+    def reject(self):
+        if self.context and self.timer.isActive():
+            self.context.cancelled = True
+            self.runner.report.cancelled = True
+            self.core.sanities.lastReport = self.runner.report
+        self.timer.stop()
+        if self.iterator:
+            self.iterator.close()
+        super(SanityValidationDialog, self).reject()
+
+    def accept(self):
+        if self.context and self.runner.report.can_continue(self.context.settings):
+            if (self.core.prismIni != self.projectConfig
+                    or self.core.getCurrentFileName() != self.context.scene.get("path")):
+                self.core.popup("The project or scene changed. Run validation again before continuing.")
+                self.start()
+                return
+            super(SanityValidationDialog, self).accept()
 
 
 class CreateProject(QDialog, CreateProject_ui.Ui_dlg_createProject):
@@ -2181,7 +3260,8 @@ class CreateProductVersionDlg(QDialog):
     """Dialog for creating new product versions with file/folder selection.
     
     Allows creating product versions with version number, location, and
-    file/folder path selection via drag & drop or browse.
+    file/folder path selection via drag & drop or browse. Renaming follows the
+    project naming convention and is limited to a single file or sequence.
     
     Attributes:
         core: PrismCore instance
@@ -2265,6 +3345,18 @@ class CreateProductVersionDlg(QDialog):
         self.w_filePath.dragLeaveEvent = self.fileDragLeaveEvent
         self.w_filePath.dropEvent = self.fileDropEvent
 
+        row += 1
+
+        self.l_rename = QLabel("Rename files:")
+        self.chb_rename = QCheckBox()
+        self.chb_rename.setChecked(True)
+        self.chb_rename.setToolTip(
+            "When enabled, ingested files are renamed to match the project naming convention.\n"
+            "Uncheck to keep the original file names. Sequence frame numbers are preserved.\n"
+            "Renaming is not available for unrelated files or folders to avoid breaking references."
+        )
+        self.lo_settings.addWidget(self.l_rename, row, 0)
+        self.lo_settings.addWidget(self.chb_rename, row, 1)
         row += 1
 
         self.bb_main = QDialogButtonBox()
@@ -2360,9 +3452,28 @@ class CreateProductVersionDlg(QDialog):
             fname = [
                 os.path.normpath(str(url.toLocalFile())) for url in e.mimeData().urls()
             ]
-            self.l_filePath.setText("\n".join(fname))
+            self.setFilePaths("\n".join(fname))
         else:
             e.ignore()
+
+    @err_catcher(name=__name__)
+    def setFilePaths(self, paths: str) -> None:
+        """Set source paths and prevent renaming unrelated files or folders."""
+        self.l_filePath.setText(paths or "< Click or Drag & Drop files >")
+        files = [path for path in paths.split("\n") if path]
+        enabled = not files or self.core.products.canRenameProductFiles(files)
+        if not enabled:
+            self.chb_rename.setChecked(False)
+        elif not self.chb_rename.isEnabled():
+            self.chb_rename.setChecked(True)
+
+        self.chb_rename.setEnabled(enabled)
+        if enabled:
+            self.chb_rename.setText("")
+        elif any(os.path.isdir(path) for path in files):
+            self.chb_rename.setText("(not available when ingesting folders)")
+        else:
+            self.chb_rename.setText("(not available when ingesting multiple files)")
 
     @err_catcher(name=__name__)
     def browseFolder(self) -> None:
@@ -2373,7 +3484,7 @@ class CreateProductVersionDlg(QDialog):
         )
 
         if selectedPath:
-            self.l_filePath.setText(selectedPath.replace("\\", "/"))
+            self.setFilePaths(selectedPath.replace("\\", "/"))
 
     @err_catcher(name=__name__)
     def browseFile(self) -> None:
@@ -2384,7 +3495,7 @@ class CreateProductVersionDlg(QDialog):
         )[0]
 
         if selectedFile:
-            self.l_filePath.setText(selectedFile.replace("\\", "/"))
+            self.setFilePaths(selectedFile.replace("\\", "/"))
 
     @err_catcher(name=__name__)
     def openFolder(self) -> None:
@@ -2395,7 +3506,7 @@ class CreateProductVersionDlg(QDialog):
     @err_catcher(name=__name__)
     def clearFiles(self) -> None:
         """Clear the file path selection."""
-        self.l_filePath.setText("< Click or Drag & Drop files >")
+        self.setFilePaths("")
 
     @err_catcher(name=__name__)
     def createClicked(self) -> None:
@@ -4121,6 +5232,8 @@ class StatePresets(QGroupBox):
     @err_catcher(name=__name__)
     def loadPresetData(self, data: List[Dict]) -> None:
         """Load preset data and create preset items.
+
+        Presets without default-task scopes retain the item's unassigned scope.
         
         Args:
             data: List of preset configuration dictionaries.
@@ -4129,7 +5242,7 @@ class StatePresets(QGroupBox):
         for data in data:
             self.addItem(
                 name=data["name"],
-                dftTasks=data["dftTasks"],
+                dftTasks=data.get("dftTasks"),
                 states=data["states"],
             )
 

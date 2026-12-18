@@ -595,7 +595,7 @@ class ImportFileClass(object):
             )
 
         # temporary workaround until all plugin handle the settings argument
-        if self.core.appPlugin.pluginName == "Maya":
+        if self.core.appPlugin.pluginName in ["Maya", "Nuke"]:
             importResult = self.core.appPlugin.sm_import_importToApp(
                 self, doImport=doImport, update=update, impFileName=impFileName, settings=settings
             )
@@ -856,20 +856,28 @@ class ImportFileClass(object):
         self,
         item: Optional[Any] = None,
         baseText: str = "Do you also want to delete the connected objects?\n\n",
-    ) -> None:
+    ) -> Optional[bool]:
         """Cleanup before state deletion.
         
-        Optionally deletes imported objects from scene.
+        Optionally deletes imported objects from scene. Plugins can handle
+        connected-object deletion; False cancels deletion of the state.
+        The preImportStateDelete callback accepts {"handled": True} to skip
+        node deletion or {"cancel": True} to keep the state.
         
         Args:
             item: State item being deleted
             baseText: Base message text for confirmation dialog
         """
         if len(self.nodes) > 0 and self.stateMode != "ApplyCache":
+            results = self.core.callback("preImportStateDelete", self, baseText=baseText)
+            if any(isinstance(result, dict) and result.get("cancel") for result in results):
+                return False
+
+            handled = any(isinstance(result, dict) and result.get("handled") for result in results)
             message = baseText
             validNodes = [
                 x for x in self.nodes if self.core.appPlugin.isNodeValid(self, x)
-            ]
+            ] if not handled else []
             if len(validNodes) > 0:
                 for idx, val in enumerate(validNodes):
                     if idx > 5:
@@ -892,14 +900,16 @@ class ImportFileClass(object):
     @err_catcher(name=__name__)
     def getStateProps(self) -> Dict[str, Any]:
         """Get all state properties for saving.
+
+        Serialize tracked nodes independently of the potentially stale UI list.
         
         Returns:
             Dictionary containing all state settings and values
         """
         connectedNodes = []
         if self.chb_trackObjects.isChecked():
-            for idx in range(self.lw_objects.count()):
-                connectedNodes.append([self.lw_objects.item(idx).text(), self.nodes[idx]])
+            for node in self.nodes:
+                connectedNodes.append([self.core.appPlugin.getNodeName(self, node), node])
 
         stateProps = {
             "statename": self.e_name.text(),

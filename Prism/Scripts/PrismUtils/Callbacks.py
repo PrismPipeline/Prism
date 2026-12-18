@@ -381,6 +381,7 @@ class Callbacks(object):
             preImport, prePlayblast, preRender, preSaveScene, and postPublish
         """
         return [
+            "registerSanityChecks",
             "prePublish",
             "postExport",
             "postImport",

@@ -380,7 +380,8 @@ class ProjectEntities(object):
             handles: If True, include handle frames in the range.
             
         Returns:
-            Optional[List[int]]: Two-element list [start, end] or None if no range defined.
+            Optional[List[int]]: Two-element list [start, end] or None if missing or invalid.
+                Invalid stored ranges are reported to the user.
         """
         shotRange = None
         ranges = self.core.getConfig("shotRanges", config="shotinfo") or {}
@@ -388,15 +389,23 @@ class ProjectEntities(object):
             if entity.get("episode") in ranges:
                 if entity.get("sequence") in ranges[entity["episode"]]:
                     if entity.get("shot") in ranges[entity["episode"]][entity["sequence"]]:
-                        shotRange = ranges[entity["episode"]][entity["sequence"]][entity["shot"]].copy()
+                        shotRange = ranges[entity["episode"]][entity["sequence"]][entity["shot"]]
 
         else:
             if entity.get("sequence") in ranges:
                 if entity.get("shot") in ranges[entity["sequence"]]:
-                    shotRange = ranges[entity["sequence"]][entity["shot"]].copy()
+                    shotRange = ranges[entity["sequence"]][entity["shot"]]
 
         if not shotRange:
             return
+
+        if not isinstance(shotRange, (list, tuple)) or len(shotRange) != 2:
+            msg = "Invalid frame range in the project's shot info.\n\nShot: %s\nStored range: %r\n\nExpected [start, end]. Check the shot info and episodic shot-range setting." % (self.getShotName(entity), shotRange)
+            logger.warning(msg)
+            self.core.popup(msg)
+            return
+
+        shotRange = list(shotRange)
 
         if handles:
             metaData = self.getMetaData(entity)
@@ -757,7 +766,6 @@ class ProjectEntities(object):
             List[str]: List of department names.
         """
         departments = []
-        path = self.core.getEntityPath(entity=entity, reqEntity="step")
         stepDirs = []
 
         templates = self.core.projects.getResolvedProjectStructurePaths(
@@ -793,7 +801,7 @@ class ProjectEntities(object):
 
     @err_catcher(name=__name__)
     def getCategories(self, entity: Dict[str, Any], step: Optional[str] = None) -> List[str]:
-        """Get all categories (tasks) for an entity and optional department.
+        """Find task folders using the project templates across global/local storage.
         
         Args:
             entity: Entity dict.
@@ -803,26 +811,43 @@ class ProjectEntities(object):
             List[str]: List of category/task names.
         """
         cats = []
-        path = self.core.getEntityPath(entity=entity, step=step)
-        catDirs = [path]
+        context = entity.copy()
+        context.pop("task", None)
+        if step:
+            context["department"] = step
+        else:
+            context.pop("department", None)
 
-        if self.core.useLocalFiles:
-            path = self.core.convertPath(path, target="global")
-            lpath = self.core.convertPath(path, target="local")
-            catDirs = [path, lpath]
+        templates = self.core.projects.getResolvedProjectStructurePaths(
+            "tasks", context=context
+        )
+        catDirs = []
+        for template in templates:
+            if self.core.useLocalFiles:
+                paths = [
+                    self.core.convertPath(template, target="global"),
+                    self.core.convertPath(template, target="local"),
+                ]
+            else:
+                paths = [template]
+
+            for path in paths:
+                if path not in catDirs:
+                    catDirs.append(path)
 
         dirContent = []
-
         for cDir in catDirs:
-            if os.path.exists(cDir):
-                dirContent += [os.path.join(cDir, x) for x in os.listdir(cDir)]
+            dirContent += self.core.projects.getMatchingPaths(cDir)
 
-        for i in sorted(dirContent, key=lambda x: os.path.basename(x)):
-            catName = os.path.basename(i)
+        for content in sorted(dirContent, key=lambda x: x.get("task", "")):
+            catName = content.get("task", "")
+            if not catName:
+                continue
+
             if catName.startswith("_"):
                 continue
 
-            if os.path.isdir(i) and catName not in cats:
+            if os.path.isdir(content["path"]) and catName not in cats:
                 cats.append(catName)
 
         cats = self.orderTasks(entity, step, cats)
@@ -830,61 +855,87 @@ class ProjectEntities(object):
 
     @err_catcher(name=__name__)
     def getScenefiles(self, entity: Optional[Dict[str, Any]] = None, step: Optional[str] = None, category: Optional[str] = None, extensions: Optional[List[str]] = None, path: Optional[str] = None) -> List[str]:
-        """Get all scenefile paths matching the criteria.
+        """Find scenefiles in directories resolved from the scenefile templates.
+
+        Explicit directory searches and legacy asset layouts scan only that directory.
         
         Args:
             entity: Optional entity dict to filter by.
             step: Optional department name.
             category: Optional task name.
             extensions: Optional list of file extensions to filter.
-            path: Optional specific path to search.
+            path: Optional directory to search directly instead of using templates.
             
         Returns:
             List[str]: List of scenefile paths, or empty if neither entity nor path is supplied.
         """
         scenefiles = []
+        matchTemplates = False
 
         if not path:
             if not entity:
                 return scenefiles
 
-            if entity["type"] == "asset":
-                if (
-                    self.core.compareVersions(self.core.projectVersion, "v1.2.1.6")
-                    == "lower"
-                ):
-                    path = self.core.getEntityPath(entity=entity, step=step)
-                else:
-                    path = self.core.getEntityPath(
-                        entity=entity, step=step, category=category
-                    )
-            elif entity["type"] == "shot":
-                path = self.core.getEntityPath(
-                    entity=entity,
-                    step=step,
-                    category=category,
-                )
+            if entity.get("type") not in ("asset", "shot"):
+                logger.warning("Cannot discover scenefiles for entity type: %s", entity.get("type"))
+                return scenefiles
 
-        sceneDirs = [path]
+            if (
+                entity["type"] == "asset"
+                and self.core.compareVersions(self.core.projectVersion, "v1.2.1.6") == "lower"
+            ):
+                path = self.core.getEntityPath(entity=entity, step=step)
+            else:
+                context = entity.copy()
+                for key in ("version", "comment", "user", "extension"):
+                    context.pop(key, None)
+
+                if step:
+                    context["department"] = step
+                if category:
+                    context["task"] = category
+
+                key = "assetScenefiles" if entity["type"] == "asset" else "shotScenefiles"
+                templates = self.core.projects.getResolvedProjectStructurePaths(
+                    key, context=context
+                )
+                sceneDirs = [os.path.dirname(template) for template in templates]
+                matchTemplates = True
+
+        if not matchTemplates:
+            sceneDirs = [path]
 
         if self.core.useLocalFiles:
-            path = self.core.convertPath(path, target="global")
-            lpath = self.core.convertPath(path, target="local")
-            sceneDirs = [path, lpath]
+            sceneDirs = [
+                self.core.convertPath(directory, target=location)
+                for location in ("global", "local")
+                for directory in sceneDirs
+            ]
 
+        if matchTemplates:
+            sceneDirs = [
+                match["path"]
+                for template in sceneDirs
+                for match in self.core.projects.getMatchingPaths(template)
+                if os.path.isdir(match["path"])
+            ]
+
+        sceneDirs = list(dict.fromkeys(sceneDirs))
         sfiles = {}
         for sDir in sceneDirs:
             if not sDir:
                 continue
 
+            globalDir = self.core.convertPath(sDir, target="global") if self.core.useLocalFiles else sDir
             for root, dirs, files in os.walk(sDir):
                 for f in files:
-                    if f in sfiles:
+                    sceneKey = os.path.normcase(os.path.normpath(os.path.join(globalDir, f)))
+                    if sceneKey in sfiles:
                         continue
 
                     scenePath = os.path.join(root, f).replace("\\", "/")
                     if self.isValidScenefilename(scenePath, extensions=extensions):
-                        sfiles[f] = scenePath
+                        sfiles[sceneKey] = scenePath
                 break
 
         scenefiles = list(sfiles.values())
@@ -1217,6 +1268,22 @@ class ProjectEntities(object):
         return result
 
     @err_catcher(name=__name__)
+    def getEntityInitializationFolders(self, entity: Dict[str, Any]) -> List[str]:
+        """Get template folder prefixes before the first unresolved path component."""
+        folders = []
+        for key in ("departments", "products", "3drenders", "2drenders", "playblasts"):
+            paths = self.core.projects.getResolvedProjectStructurePaths(
+                key, context=entity.copy()
+            )
+            for path in paths:
+                unresolved = re.search(r"@[^@]+@", path)
+                folder = os.path.dirname(path[:unresolved.start()]) if unresolved else path
+                if folder not in folders:
+                    folders.append(folder)
+
+        return folders
+
+    @err_catcher(name=__name__)
     def createAsset(self, entity: Dict[str, Any], description: Optional[str] = None, preview: Optional[QPixmap] = None, metaData: Optional[Dict] = None, dialog: Optional[Any] = None) -> Dict[str, Any]:
         """Create an asset entity with all necessary folders.
         
@@ -1248,28 +1315,7 @@ class ProjectEntities(object):
                 except Exception as e:
                     return {"error": "Failed to create folder:\n\n%s\n\nError: %s" % (aFolder, str(e))}
 
-        assetDep = self.core.projects.getResolvedProjectStructurePath(
-            "departments", context=entity
-        )
-        assetProducts = self.core.projects.getResolvedProjectStructurePath(
-            "products", context=entity
-        )
-        asset3dRenders = self.core.projects.getResolvedProjectStructurePath(
-            "3drenders", context=entity
-        )
-        asset2dRenders = self.core.projects.getResolvedProjectStructurePath(
-            "2drenders", context=entity
-        )
-        assetPlayblasts = self.core.projects.getResolvedProjectStructurePath(
-            "playblasts", context=entity
-        )
-        assetFolders = [
-            os.path.dirname(assetDep),
-            os.path.dirname(assetProducts),
-            os.path.dirname(asset3dRenders),
-            os.path.dirname(asset2dRenders),
-            os.path.dirname(assetPlayblasts),
-        ]
+        assetFolders = self.getEntityInitializationFolders(entity)
 
         for assetFolder in assetFolders:
             if not os.path.exists(assetFolder):
@@ -1330,33 +1376,9 @@ class ProjectEntities(object):
 
                 break
 
-        shotDep = self.core.projects.getResolvedProjectStructurePath(
-            "departments", context=entity
-        )
-        shotProducts = self.core.projects.getResolvedProjectStructurePath(
-            "products", context=entity
-        )
-        shot3dRenders = self.core.projects.getResolvedProjectStructurePath(
-            "3drenders", context=entity
-        )
-        shot2dRenders = self.core.projects.getResolvedProjectStructurePath(
-            "2drenders", context=entity
-        )
-        shotPlayblasts = self.core.projects.getResolvedProjectStructurePath(
-            "playblasts", context=entity
-        )
-        shotFolders = [
-            os.path.dirname(shotDep),
-            os.path.dirname(shotProducts),
-            os.path.dirname(shot3dRenders),
-            os.path.dirname(shot2dRenders),
-            os.path.dirname(shotPlayblasts),
-        ]
+        shotFolders = self.getEntityInitializationFolders(entity)
 
         for shotFolder in shotFolders:
-            while "@" in os.path.basename(shotFolder):
-                shotFolder = os.path.dirname(shotFolder)
-
             if not os.path.exists(shotFolder):
                 while not os.path.exists(shotFolder):
                     try:
@@ -1388,6 +1410,154 @@ class ProjectEntities(object):
         }
         logger.debug("shot created: %s" % result)
         return result
+
+    @err_catcher(name=__name__)
+    def deleteAsset(self, asset: Dict[str, Any], origin: Optional[Any] = None) -> None:
+        """
+        Deletes the specified asset and all of its associated files.
+
+        Args:
+            asset (Dict[str, Any]): The asset entity to be deleted.
+            origin (Optional[Any]): The origin EntityWidget object that triggered the deletion. Can be None.
+
+        Returns:
+            None
+        """
+        assetName = asset.get("asset_path")
+        msg = "Are you sure you want to delete asset \"%s\" and all of it's files?\n\nThis cannot be undone." % assetName
+        result = self.core.popupQuestion(msg)
+        if result != "Yes":
+            return
+
+        assetPath = self.core.getEntityPath(asset)
+        while True:
+            try:
+                if os.path.exists(assetPath):
+                    shutil.rmtree(assetPath)
+                    logger.debug("deleted folder: %s" % assetPath)
+                if self.core.useLocalFiles:
+                    lAssetPath = assetPath.replace(
+                        self.core.projectPath, self.core.localProjectPath
+                    )
+                    if os.path.exists(lAssetPath):
+                        shutil.rmtree(lAssetPath)
+                        logger.debug("deleted folder: %s" % lAssetPath)
+                break
+            except Exception as e:
+                msg = (
+                    'Permission denied.\nAnother programm uses files in the assetfolder.\n\nThe asset "%s" could not be deleted completly.\n\n%s'
+                    % (assetName, str(e))
+                )
+                result = self.core.popupQuestion(msg, buttons=["Retry", "Cancel"])
+                if result == "Cancel":
+                    self.core.popup("Deleting asset canceled.")
+                    return
+
+        if asset.get("type") == "asset":
+            path = self.core.entities.getEntityPreviewPath(asset)
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                    logger.debug("deleted file: %s" % path)
+                except Exception as e:
+                    logger.warning("failed to delete file: %s - %s" % (path, e))
+
+        changed = False
+        data = self.core.getConfig(config="assetinfo") or {}
+        entityName = self.core.entities.getAssetNameFromPath(assetName)
+        if "assets" in data:
+            if entityName in data["assets"]:
+                del data["assets"][entityName]
+                changed = True
+
+        if entityName in data:
+            del data[entityName]
+            changed = True
+
+        if changed:
+            self.core.setConfig(data=data, config="assetinfo", updateNestedData=False)
+
+        self.core.call(name="onAssetDeleted",
+            args=[self, asset, origin],
+        )
+
+        if origin:
+            origin.refreshEntities(restoreSelection=True)
+
+    @err_catcher(name=__name__)
+    def deleteShot(self, shot: Dict[str, Any], origin: Optional[Any] = None) -> None:
+        """
+        Deletes the specified shot and all of its associated files.
+
+        Args:
+            shot (Dict[str, Any]): The shot entity to be deleted.
+            origin (Optional[Any]): The origin EntityWidget object that triggered the deletion. Can be None. Defaults to None.
+
+        Returns:
+            None
+        """
+        shotName = self.core.entities.getShotName(shot)
+        msg = "Are you sure you want to delete shot \"%s\" and all of it's files?\n\nThis cannot be undone." % shotName
+        result = self.core.popupQuestion(msg)
+        if result != "Yes":
+            return
+
+        shotPath = self.core.getEntityPath(shot)
+        while True:
+            try:
+                if os.path.exists(shotPath):
+                    shutil.rmtree(shotPath)
+                    logger.debug("deleted folder: %s" % shotPath)
+                if self.core.useLocalFiles:
+                    lShotPath = shotPath.replace(
+                        self.core.projectPath, self.core.localProjectPath
+                    )
+                    if os.path.exists(lShotPath):
+                        shutil.rmtree(lShotPath)
+                        logger.debug("deleted folder: %s" % lShotPath)
+                break
+            except Exception as e:
+                msg = (
+                    'Permission denied.\nAnother programm uses files in the shotfolder.\n\nThe shot "%s" could not be deleted completly.\n\n%s'
+                    % (shotName, str(e))
+                )
+                result = self.core.popupQuestion(msg, buttons=["Retry", "Cancel"])
+                if result == "Cancel":
+                    self.core.popup("Deleting shot canceled.")
+                    return
+
+        path = self.core.entities.getEntityPreviewPath(shot)
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+                logger.debug("deleted file: %s" % path)
+            except Exception as e:
+                logger.warning("failed to delete file: %s - %s" % (path, e))
+
+        changed = False
+        data = self.core.getConfig(config="shotinfo") or {}
+        if "shots" in data:
+            if shot["sequence"] in data["shots"]:
+                if shot["shot"] in data["shots"][shot["sequence"]]:
+                    del data["shots"][shot["sequence"]][shot["shot"]]
+                    changed = True
+
+        if "shotRanges" in data:
+            if shot["sequence"] in data["shotRanges"]:
+                if shot["shot"] in data["shotRanges"][shot["sequence"]]:
+                    del data["shotRanges"][shot["sequence"]][shot["shot"]]
+                    changed = True
+
+        if changed:
+            self.core.setConfig(data=data, config="shotinfo", updateNestedData=False)
+
+        self.core.callback(
+            name="onShotDeleted",
+            args=[self, shot, origin],
+        )
+
+        if origin:
+            origin.refreshEntities(restoreSelection=True)
 
     @err_catcher(name=__name__)
     def createDepartment(self, department: str, entity: Dict[str, Any], stepPath: str = "", createCat: bool = True) -> str:
@@ -1482,12 +1652,12 @@ class ProjectEntities(object):
             return abbrvs[0]
 
     @err_catcher(name=__name__)
-    def getPrismDepartmentFromCustomName(self, name: str) -> Optional[str]:
+    def getPrismDepartmentFromCustomName(self, name: str, _visited: Optional[set] = None) -> Optional[str]:
         """Convert custom department names to standard Prism department names.
         
         Maps various common abbreviations and names to standard Prism departments
         (Concept, Modeling, Surfacing, Rigging, Layout, Animation, FX, Lighting, Compositing).
-        Checks environment variables for custom names.
+        Checks environment variables for custom names and stops cyclic mappings.
         
         Args:
             name: Department name or abbreviation (case-insensitive).
@@ -1496,6 +1666,12 @@ class ProjectEntities(object):
             Optional[str]: Standard Prism department name or original name if no match.
         """
         name = name.lower()
+        if _visited is None:
+            _visited = set()
+        if name in _visited:
+            logger.warning("Cyclic department mapping detected for '%s'.", name)
+            return name
+        _visited.add(name)
 
         cptNames = ["cpt", "concept"]
         if os.getenv("PRISM_CONCEPT_NAME"):
@@ -1568,8 +1744,8 @@ class ProjectEntities(object):
             return "Compositing"
 
         newName = self.getLongDepartmentName("asset", name) or self.getLongDepartmentName("shot", name)
-        if newName and newName != name:
-            name = self.getPrismDepartmentFromCustomName(newName)
+        if newName and newName.lower() != name:
+            name = self.getPrismDepartmentFromCustomName(newName, _visited=_visited)
 
         return name
 
@@ -2063,16 +2239,7 @@ class ProjectEntities(object):
 
     @err_catcher(name=__name__)
     def setComment(self, filepath: str, comment: str) -> str:
-        """Set a comment for a scenefile.
-        
-        Args:
-            filepath: Path to scenefile.
-            comment: Comment text.
-            
-        Returns:
-            str: The comment that was set.
-        """
-        """Set or update the comment for a scenefile.
+        """Set or update the comment without changing the scenefile's storage location.
         
         Args:
             filepath: Path to scenefile.
@@ -2085,9 +2252,7 @@ class ProjectEntities(object):
         data = self.core.getScenefileData(filepath)
 
         if self.core.useLocalFiles:
-            localPath = filepath.replace(
-                self.core.projectPath, self.core.localProjectPath
-            )
+            localPath = self.core.convertPath(filepath, target="local", filetype="scenefile")
             if os.path.exists(localPath):
                 localData = self.core.getScenefileData(localPath)
                 scenedata = {"entity": localData}
@@ -2108,13 +2273,15 @@ class ProjectEntities(object):
 
                 scenedata["comment"] = comment
                 if "department" in localData:
-                    newPath = self.core.generateScenePath(**scenedata)
+                    newPath = self.core.generateScenePath(location="local", **scenedata)
                     if self.core.copySceneFile(localPath, newPath, mode="move") is False:
                         return localPath
                 else:
                     newPath = localPath
 
                 self.setScenefileInfo(newPath, "comment", comment)
+                if os.path.normcase(os.path.normpath(localPath)) == os.path.normcase(os.path.normpath(filepath)):
+                    return newPath
 
         if os.path.exists(filepath):
             scenedata = {"entity": data}
@@ -2310,6 +2477,32 @@ class ProjectEntities(object):
 
         if shotConfig is not None:
             self.core.setConfig(data=shotConfig, config="shotinfo", updateNestedData=False)
+
+    @err_catcher(name=__name__)
+    def deleteAsset(self, asset: Dict[str, Any]) -> None:
+        """Delete an asset's global and local folders, with retry on failure.
+
+        Args:
+            asset: Asset entity dict with 'type' and 'asset_path' keys.
+        """
+        assetPath = self.core.getEntityPath(entity=asset)
+        assetPaths = [assetPath]
+        if self.core.useLocalFiles:
+            assetPaths.append(self.core.convertPath(assetPath, target="local"))
+
+        while True:
+            try:
+                for path in dict.fromkeys(assetPaths):
+                    if os.path.exists(path):
+                        shutil.rmtree(path)
+
+                return
+            except Exception as error:
+                msg = 'The asset "%s" could not be deleted completely.\nAnother program may be using its files.\n\n%s' % (asset["asset_path"], error)
+                result = self.core.popupQuestion(msg, buttons=["Retry", "Cancel"])
+                if result != "Retry":
+                    self.core.popup("Deleting asset canceled.")
+                    return
 
     @err_catcher(name=__name__)
     def deleteShot(self, shot: dict) -> None:
@@ -2566,6 +2759,83 @@ class ProjectEntities(object):
                 del curRange[curSeqName]
                 curRange[newSeqName] = cursRange
                 self.core.setConfig("shots", val=curRange, config="shotinfo")
+
+    @err_catcher(name=__name__)
+    def renameAsset(self, curAssetData: Dict[str, str], newAssetData: Dict[str, str], locations: Optional[List[str]] = None) -> None:
+        """Rename an asset's folders, nested names, sidecars, preview, and info.
+
+        Args:
+            curAssetData: Current asset entity dict with 'asset_path'.
+            newAssetData: New asset entity dict with 'asset_path'.
+            locations: Locations to rename ('global', 'local'), or all if empty.
+        """
+        assetFolder = os.path.normpath(self.core.getEntityPath(entity=curAssetData))
+        newAssetFolder = os.path.normpath(self.core.getEntityPath(entity=newAssetData))
+        if assetFolder == newAssetFolder:
+            return
+
+        assetFolders = {}
+        if not locations or "global" in locations:
+            assetFolders[assetFolder] = newAssetFolder
+
+        if self.core.useLocalFiles and (not locations or "local" in locations):
+            localFolder = self.core.convertPath(assetFolder, target="local")
+            newLocalFolder = self.core.convertPath(newAssetFolder, target="local")
+            assetFolders[localFolder] = newLocalFolder
+
+        if not assetFolders:
+            return
+
+        oldName = self.getAssetNameFromPath(curAssetData["asset_path"])
+        newName = self.getAssetNameFromPath(newAssetData["asset_path"])
+        while True:
+            try:
+                for source, target in assetFolders.items():
+                    if os.path.exists(source):
+                        os.rename(source, target)
+
+                    for root, folders, files in os.walk(target, topdown=False):
+                        for filename in files:
+                            filepath = os.path.join(root, filename)
+                            if os.path.splitext(filename)[1] == self.core.configs.preferredExtension:
+                                if self.core.getConfig("asset", configPath=filepath) == oldName:
+                                    self.core.setConfig("asset", val=newName, configPath=filepath)
+
+                                assetPath = self.core.getConfig("asset_path", configPath=filepath)
+                                if assetPath and os.path.normpath(assetPath) == os.path.normpath(curAssetData["asset_path"]):
+                                    self.core.setConfig("asset_path", val=newAssetData["asset_path"], configPath=filepath)
+
+                            if oldName != newName and oldName in filename:
+                                os.rename(filepath, os.path.join(root, filename.replace(oldName, newName)))
+
+                        for folder in folders:
+                            if oldName != newName and oldName in folder:
+                                os.rename(os.path.join(root, folder), os.path.join(root, folder.replace(oldName, newName)))
+
+                oldPreview = self.getEntityPreviewPath(curAssetData)
+                newPreview = self.getEntityPreviewPath(newAssetData)
+                if oldPreview != newPreview and os.path.exists(oldPreview):
+                    os.rename(oldPreview, newPreview)
+
+                break
+            except Exception as error:
+                logger.debug(error)
+                msg = 'The asset "%s" could not be renamed to "%s" completely.\nAnother program may be using its files.\n\n%s' % (curAssetData["asset_path"], newAssetData["asset_path"], error)
+                result = self.core.popupQuestion(msg, buttons=["Retry", "Cancel"], icon=QMessageBox.Warning)
+                if result != "Retry":
+                    self.core.popup("Renaming asset canceled.")
+                    return
+
+        if oldName != newName:
+            assetInfo = self.core.getConfig(config="assetinfo", allowCache=False) or {}
+            changed = False
+            for entries in (assetInfo, assetInfo.get("assets", {})):
+                if oldName in entries:
+                    entries[newName] = entries.pop(oldName)
+                    changed = True
+
+            if changed:
+                self.core.setConfig(data=assetInfo, config="assetinfo", updateNestedData=False)
 
     @err_catcher(name=__name__)
     def renameShot(self, curShotData: Dict[str, str], newShotData: Dict[str, str], locations: Optional[List[str]] = None) -> None:
@@ -3286,7 +3556,8 @@ class ProjectEntities(object):
     def getTaskNames(self, taskType: Optional[str] = None, locations: Optional[List] = None, context: Optional[Dict] = None, key: Optional[str] = None, taskname: Optional[str] = None, addDepartments: bool = True) -> List[str]:
         """Get all task/product/identifier names for a given type.
         
-        Scans project structure to find all existing tasks, products, or identifiers.
+        Scans project structure to find all existing tasks, products, or identifiers,
+        retaining context fields already resolved into the matching path.
         
         Args:
             taskType: Type of tasks to get ('export', '3d', '2d', 'playblast', 'external', 'textures').
@@ -3351,7 +3622,7 @@ class ProjectEntities(object):
                 key, context=context
             )
             productData = self.core.projects.getMatchingPaths(template)
-            productDicts += productData
+            productDicts += [dict(context, **data) for data in productData]
 
         taskList = []
         for data in productDicts:
@@ -4085,6 +4356,8 @@ class ProjectEntities(object):
         """
 
         steps = self.core.callback("getAvailableSceneBuildingSteps", args=[app]) or []
+        steps = copy.deepcopy(steps)
+        self.core.callback("extendSceneBuildingSteps", args=[app, steps])
         return steps
 
     @err_catcher(name=__name__)
@@ -4684,6 +4957,10 @@ class ProjectEntities(object):
         )
 
         lo_main = QVBoxLayout(summaryWidget)
+        if plan.get("messages"):
+            messageLabel = QLabel("\n".join(plan["messages"]))
+            messageLabel.setWordWrap(True)
+            lo_main.addWidget(messageLabel)
         lo_main.setContentsMargins(10, 10, 10, 10)
         lo_main.setSpacing(8)
 
@@ -4952,6 +5229,60 @@ class ProjectEntities(object):
 
         return tags
 
+    def filterSceneBuildingVersions(
+        self, step: Dict[str, Any], context: Dict[str, Any], versions: List[Dict[str, Any]],
+        kind: str, messages: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        filters = [
+            setting for setting in step.get("settings") or []
+            if setting.get("versionFilter") and str(setting.get("value") or "").strip()
+        ]
+        if not filters:
+            return versions
+
+        request = {"versions": list(versions), "handled": [], "messages": []}
+        self.core.callback("filterSceneBuildingVersions", args=[step, context, kind, request])
+        missing = {setting["versionFilter"] for setting in filters} - set(request["handled"])
+        if missing:
+            request["versions"] = []
+            request["messages"].append(self.core.tr("Version filtering unavailable: %s") % ", ".join(sorted(missing)))
+
+        targetMessages = messages if messages is not None else step.setdefault("_sceneBuildingMessages", [])
+        for message in request["messages"]:
+            if message not in targetMessages:
+                targetMessages.append(message)
+
+        return request["versions"]
+
+    def getSceneBuildingProductPath(
+        self, step: Dict[str, Any], product: Dict[str, Any], includeMaster: bool = True,
+        messages: Optional[List[str]] = None,
+    ) -> Optional[str]:
+        versions = self.core.products.getVersionsFromProduct(product, product["product"]) or []
+        versions = self.filterSceneBuildingVersions(step, product, versions, "product", messages=messages)
+        version = self.core.products.getLatestVersionFromVersions(versions, includeMaster=includeMaster)
+        if not version and versions and any(
+            setting.get("versionFilter") and str(setting.get("value") or "").strip()
+            for setting in step.get("settings") or []
+        ):
+            targetMessages = messages if messages is not None else step.setdefault("_sceneBuildingMessages", [])
+            message = self.core.tr("No usable product version matches the filter for %s.") % product["product"]
+            if message not in targetMessages:
+                targetMessages.append(message)
+
+        return self.core.products.getPreferredFileFromVersion(version) if version else None
+
+    def getSceneBuildingMediaVersion(
+        self, step: Dict[str, Any], entity: Dict[str, Any], identifier: Dict[str, Any],
+        messages: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        context = dict(entity)
+        context.update(identifier)
+        context["mediaType"] = context.get("mediaType") or "3drenders"
+        versions = self.core.mediaProducts.getVersionsFromIdentifier(context) or []
+        versions = self.filterSceneBuildingVersions(step, context, versions, "media", messages=messages)
+        return self.core.mediaProducts.getLatestVersionFromVersions(versions)
+
     @err_catcher(name=__name__)
     def _getSceneBuildingImportProductsPlan(
         self,
@@ -4960,6 +5291,7 @@ class ProjectEntities(object):
         createStateManager: bool = False,
     ) -> Dict[str, Any]:
         plan = {
+            "messages": [],
             "state_manager": None,
             "new_imports": [],
             "state_updates": [],
@@ -5019,6 +5351,7 @@ class ProjectEntities(object):
         desiredByIdentity = {}
         desiredCacheByIdentity = {}
         desiredCountByIdentity = {}
+        protectedIdentities = set()
         sourceEntities = []
         connectedAssetCounts = {}
         if sourceSettings["sourceEntity"]:
@@ -5067,12 +5400,12 @@ class ProjectEntities(object):
                 if not productName:
                     continue
 
-                productPath = self.core.products.getLatestVersionpathFromProduct(
-                    productName,
-                    entity=product,
-                    includeMaster=includeMaster,
+                productPath = self.getSceneBuildingProductPath(
+                    step, product, includeMaster=includeMaster, messages=plan["messages"],
                 )
                 if not productPath:
+                    if plan["messages"]:
+                        protectedIdentities.add(self._getSceneBuildingImportProductIdentity(product))
                     continue
 
                 try:
@@ -5141,7 +5474,7 @@ class ProjectEntities(object):
                 }
                 if identity in desiredByIdentity:
                     existingByIdentity.setdefault(identity, []).append(entry)
-                else:
+                elif identity not in protectedIdentities:
                     staleCandidates.append(entry)
 
         for identity, desiredPath in desiredByIdentity.items():
@@ -5160,8 +5493,9 @@ class ProjectEntities(object):
 
             matchingEntries = []
             nonMatchingEntries = []
+            isMissing = getattr(self.core.appPlugin, "sm_import_isImportMissing", lambda state: False)
             for entry in entries:
-                if os.path.normpath(entry["path"]) == desiredNormPath:
+                if os.path.normpath(entry["path"]) == desiredNormPath and not isMissing(entry["state_ui"]):
                     matchingEntries.append(entry)
                 else:
                     nonMatchingEntries.append(entry)
@@ -5205,7 +5539,7 @@ class ProjectEntities(object):
 
             staleByStateId[stateKey] = staleEntry
 
-        plan["stale_state_removals"] = list(staleByStateId.values())
+        plan["stale_state_removals"] = [] if plan["messages"] else list(staleByStateId.values())
 
         activeSelectionIds = set()
         for update in plan["state_updates"]:
@@ -5378,6 +5712,9 @@ class ProjectEntities(object):
             action = "no change"
             summary = self.core.tr("No tagged products found.") if newScenePreview else ""
 
+        if plan.get("messages"):
+            summary = "\n".join(([summary] if summary else []) + plan["messages"])
+
         summaryWidget = self._createSceneBuildingImportProductsSummaryWidget(
             context,
             plan,
@@ -5447,9 +5784,17 @@ class ProjectEntities(object):
         return None, None
 
     @err_catcher(name=__name__)
-    def _getSceneBuildingShotcamVersionData(self, stateUi: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def _getSceneBuildingShotcamVersionData(self, stateUi: Any, targetPath: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         curVersion = {}
         latestVersion = {}
+        if stateUi and targetPath is not None:
+            currentPath = stateUi.getImportPath() or ""
+            curVersion = dict(self.core.paths.getCachePathData(currentPath) or {}) if currentPath else {}
+            latestVersion = dict(self.core.paths.getCachePathData(targetPath) or {}) if targetPath else {}
+            curVersion["path"] = currentPath
+            latestVersion["path"] = targetPath
+            return curVersion, latestVersion
+
         if not stateUi or not hasattr(stateUi, "checkLatestVersion"):
             return curVersion, latestVersion
 
@@ -5464,8 +5809,12 @@ class ProjectEntities(object):
         return curVersion, latestVersion
 
     @err_catcher(name=__name__)
-    def _isSceneBuildingShotcamStateOutdated(self, stateUi: Any) -> bool:
-        curVersion, latestVersion = self._getSceneBuildingShotcamVersionData(stateUi)
+    def _isSceneBuildingShotcamStateOutdated(self, stateUi: Any, targetPath: Optional[str] = None) -> bool:
+        isMissing = getattr(self.core.appPlugin, "sm_import_isImportMissing", lambda state: False)
+        if stateUi and isMissing(stateUi):
+            return True
+
+        curVersion, latestVersion = self._getSceneBuildingShotcamVersionData(stateUi, targetPath=targetPath)
 
         latestPath = latestVersion.get("path")
         latestName = latestVersion.get("version")
@@ -5667,9 +6016,12 @@ class ProjectEntities(object):
                 "summary": self.core.tr("Shotcam import is only available for shots."),
             }
 
-        latestShotcamPath = self.core.products.getLatestVersionpathFromProduct(
-            self.core.products.getShotcamProductName(), entity=shotContext
-        )
+        product = dict(shotContext, product=self.core.products.getShotcamProductName())
+        messages = []
+        latestShotcamPath = self.getSceneBuildingProductPath(step, product, messages=messages)
+        if messages:
+            return {"action": "no change", "summary": "\n".join(messages)}
+
         latestShotcamData = {}
         if latestShotcamPath:
             try:
@@ -5693,7 +6045,8 @@ class ProjectEntities(object):
         sm = self.core.getStateManager(create=False)
         _, shotcamStateUi = self._getSceneBuildingShotcamState(sm)
 
-        if not shotcamStateUi:
+        isMissing = getattr(self.core.appPlugin, "sm_import_isImportMissing", lambda state: False)
+        if not shotcamStateUi or isMissing(shotcamStateUi):
             currentInfo = self._getSceneBuildingShotcamPublishInfo("")
             latestInfo = self._getSceneBuildingShotcamPublishInfo(
                 latestShotcamPath,
@@ -5746,7 +6099,7 @@ class ProjectEntities(object):
         if not latestShotcamPath:
             currentPath = ""
             currentVersionName = ""
-            curVersion, _ = self._getSceneBuildingShotcamVersionData(shotcamStateUi)
+            curVersion, _ = self._getSceneBuildingShotcamVersionData(shotcamStateUi, targetPath="")
             currentPath = curVersion.get("path") or ""
             currentVersionName = curVersion.get("version") or ""
             if not currentPath:
@@ -5775,7 +6128,7 @@ class ProjectEntities(object):
                 "summary_widget": summaryWidget,
             }
 
-        curVersion, latestVersion = self._getSceneBuildingShotcamVersionData(shotcamStateUi)
+        curVersion, latestVersion = self._getSceneBuildingShotcamVersionData(shotcamStateUi, targetPath=latestShotcamPath)
         currentPath = curVersion.get("path") or ""
         if not currentPath:
             try:
@@ -5803,7 +6156,7 @@ class ProjectEntities(object):
             cacheData=latestShotcamData if latestPath == latestShotcamPath else None,
         )
 
-        if self._isSceneBuildingShotcamStateOutdated(shotcamStateUi):
+        if self._isSceneBuildingShotcamStateOutdated(shotcamStateUi, targetPath=latestShotcamPath):
             summary = self.core.tr("Update shotcam state")
             if curLabel or latestLabel:
                 summary = "%s -> %s" % (curLabel or "-", latestLabel or "-")
@@ -5979,13 +6332,17 @@ class ProjectEntities(object):
         self.core.sanities.checkResolution(settings)
 
     @err_catcher(name=__name__)
-    def buildSceneImportProducts(self, step: Dict[str, Any], context: Dict[str, Any]) -> None:
+    def buildSceneImportProducts(
+        self, step: Dict[str, Any], context: Dict[str, Any],
+        settings: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """
         Scene building step function to import products for an entity.
         
         Args:
             step: Step settings dict.
             context: Current scene building context dict with entity, department, task info.
+            settings: Optional application-specific import settings.
         """
         plan = self._getSceneBuildingImportProductsPlan(step, context, createStateManager=True)
         sm = plan.get("state_manager")
@@ -5993,7 +6350,9 @@ class ProjectEntities(object):
             return
 
         settings = {
+            **(settings or {}),
             "quiet": True,
+            "autoLayout": True,
         }
         if self.core.appPlugin.pluginName == "Maya":
             settings["useNamespace"] = False
@@ -6034,7 +6393,7 @@ class ProjectEntities(object):
             sm.deleteState(state)
     
     @err_catcher(name=__name__)
-    def buildSceneImportShotcam(self, step: Dict[str, Any], context: Dict[str, Any]) -> None:
+    def buildSceneImportShotcam(self, step: Dict[str, Any], context: Dict[str, Any], settings: Optional[Dict[str, Any]] = None) -> None:
         """
         Scene building step function to import shot cameras for a shot entity.
         
@@ -6046,17 +6405,32 @@ class ProjectEntities(object):
         if not entityData:
             return
 
+        product = dict(entityData, product=self.core.products.getShotcamProductName())
+        messages = []
+        targetPath = self.getSceneBuildingProductPath(step, product, messages=messages)
+        if not targetPath:
+            for message in messages:
+                logger.warning(message)
+            return
+
         sm = self.core.getStateManager()
         if not sm:
             return
 
+        settings = dict(settings or {})
+        settings["quiet"] = True
+        settings["autoLayout"] = True
+        if self.core.appPlugin.pluginName == "Maya":
+            settings.setdefault("useNamespace", False)
+
         _, shotcamStateUi = self._getSceneBuildingShotcamState(sm)
         if shotcamStateUi:
-            if self._isSceneBuildingShotcamStateOutdated(shotcamStateUi):
-                shotcamStateUi.importLatest(selectedStates=False)
+            if self._isSceneBuildingShotcamStateOutdated(shotcamStateUi, targetPath=targetPath):
+                shotcamStateUi.setImportPath(targetPath)
+                shotcamStateUi.importObject(update=True, settings=settings)
             return
 
-        sm.importShotCam(shot=entityData, quiet=True)
+        sm.importShotCam(shot=entityData, quiet=True, settings=settings, importPath=targetPath)
 
     @err_catcher(name=__name__)
     def buildSceneRunCode(self, step: Dict[str, Any], context: Dict[str, Any]) -> None:
@@ -6150,6 +6524,15 @@ class ProjectEntities(object):
             defaultStep = stepTemplateMap.get(step.get("name"))
             if not defaultStep:
                 continue
+
+            builtinStep = defaultStepMap.get(step.get("name"))
+            if (
+                builtinStep
+                and step.get("function") == builtinStep.get("function")
+                and step.get("function") != defaultStep.get("function")
+            ):
+                step["function"] = defaultStep["function"]
+                updatedConfiguredSteps = True
 
             # Backward compatibility: enrich existing saved steps with new keys
             # without overriding any user-configured values.

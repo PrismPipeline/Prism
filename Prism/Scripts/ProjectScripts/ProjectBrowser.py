@@ -178,6 +178,7 @@ class ProjectBrowser(QMainWindow, ProjectBrowser_ui.Ui_mw_ProjectBrowser):
         """Handle show event.
         
         Emits showing signal and calls onProjectBrowserShow callback.
+        Rechecks screen bounds after callbacks and native window placement.
         
         Args:
             event: Show event.
@@ -185,6 +186,7 @@ class ProjectBrowser(QMainWindow, ProjectBrowser_ui.Ui_mw_ProjectBrowser):
         self.fitWindowToScreen()
         self.showing.emit(self)
         self.core.callback(name="onProjectBrowserShow", args=[self])
+        QTimer.singleShot(0, self.fitWindowToScreen)
 
     def resizeEvent(self, event: Any) -> None:
         """Handle resize event.
@@ -517,7 +519,7 @@ class ProjectBrowser(QMainWindow, ProjectBrowser_ui.Ui_mw_ProjectBrowser):
 
     @err_catcher(name=__name__)
     def fitWindowToScreen(self) -> None:
-        """Constrain window dimensions, including its frame, to the work area."""
+        """Keep the window frame 100 pixels inside the screen's work area."""
         if self.isMaximized() or self.isFullScreen():
             return
 
@@ -525,13 +527,19 @@ class ProjectBrowser(QMainWindow, ProjectBrowser_ui.Ui_mw_ProjectBrowser):
         if not screen:
             return
 
-        available = screen.availableGeometry()
+        available = screen.availableGeometry().adjusted(100, 100, -100, -100)
         frame = self.frameGeometry()
         frameWidth = max(0, frame.width() - self.width())
         frameHeight = max(0, frame.height() - self.height())
-        width = min(self.width(), max(1, int(available.width() * 0.95) - frameWidth))
-        height = min(self.height(), max(1, int(available.height() * 0.95) - frameHeight))
+        width = min(self.width(), max(1, available.width() - frameWidth))
+        height = min(self.height(), max(1, available.height() - frameHeight))
         self.resize(width, height)
+
+        frame = self.frameGeometry()
+        x = max(available.left(), min(frame.left(), available.right() - frame.width() + 1))
+        y = max(available.top(), min(frame.top(), available.bottom() - frame.height() + 1))
+        if x != frame.left() or y != frame.top():
+            self.move(x, y)
 
     @err_catcher(name=__name__)
     def refreshRecentMenu(self) -> None:

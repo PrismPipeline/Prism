@@ -1743,6 +1743,28 @@ class ExportClass(object):
         return True
 
     @err_catcher(name=__name__)
+    def exportCameraFbx(self, filepath, startFrame, endFrame):
+        fbx_rop = self.core.appPlugin.createRop("filmboxfbx")
+        try:
+            fbx_rop.parm("sopoutput").set(filepath)
+            fbx_rop.parm("startnode").set(self.curCam.path())
+            takeResult = self.setTakeOnNode(fbx_rop)
+            if takeResult is not True:
+                return takeResult
+
+            try:
+                fbx_rop.render(frame_range=(startFrame, endFrame))
+            except hou.OperationFailed as error:
+                return [
+                    self.state.text(0)
+                    + " - error - Failed to export the camera as FBX:\n%s\n\nCheck the parameters and expressions on the camera." % error
+                ]
+        finally:
+            fbx_rop.destroy()
+
+        return True
+
+    @err_catcher(name=__name__)
     def executeState(self, parent, useVersion="next"):
         """Execute the export operation.
         
@@ -1881,15 +1903,12 @@ class ExportClass(object):
                 outputName = os.path.splitext(outputName)[0] + ".abc"
 
             if ".fbx" in shotcamFormats:
-                fbx_rop = self.core.appPlugin.createRop("filmboxfbx")
-                fbx_rop.parm("sopoutput").set(os.path.splitext(outputName)[0] + ".fbx")
-                fbx_rop.parm("startnode").set(self.curCam.path())
-                takeResult = self.setTakeOnNode(fbx_rop)
-                if takeResult is not True:
-                    return takeResult
+                fbxResult = self.exportCameraFbx(
+                    os.path.splitext(outputName)[0] + ".fbx", startFrame, endFrame
+                )
+                if fbxResult is not True:
+                    return fbxResult
 
-                fbx_rop.render(frame_range=(startFrame, endFrame))
-                fbx_rop.destroy()
                 if ".abc" not in shotcamFormats:
                     outputName = os.path.splitext(outputName)[0] + ".fbx"
 
@@ -2201,6 +2220,9 @@ class ExportClass(object):
                 usdPlug = self.core.getPlugin("USD")
                 usdPlug.api.usdExport.postExport(self, expandedOutputName)
 
+            if isinstance(result, str) and result.startswith("Execute failed"):
+                updateMaster = False
+
             if updateMaster:
                 self.handleMasterVersion(expandedOutputName)
 
@@ -2229,7 +2251,16 @@ class ExportClass(object):
                 elif not result or (not result.startswith(
                     "Execute Canceled"
                 ) and not result.startswith("Execute failed")):
-                    self.core.writeErrorLog(erStr)
+                    renderfarmPlugin = None
+                    if not self.gb_submit.isHidden() and self.gb_submit.isChecked():
+                        renderfarmPlugin = self.core.plugins.getRenderfarmPlugin(self.cb_manager.currentText())
+
+                    knownError = renderfarmPlugin and getattr(
+                        renderfarmPlugin, "isKnownSubmissionError", lambda response: False
+                    )(result)
+                    if not knownError:
+                        self.core.writeErrorLog(erStr)
+
                 return [self.state.text(0) + " - error - " + result]
 
     @err_catcher(name=__name__)

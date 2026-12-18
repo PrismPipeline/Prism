@@ -212,24 +212,28 @@ class CombineMedia(QDialog, CombineMedia_ui.Ui_dlg_CombineMedia):
                     + "%04d".replace("4", str(self.core.framePadding))
                     + inputExt
                 )
+                conversionArgs = [
+                    ffmpegPath,
+                    "-start_number",
+                    startNum,
+                    "-framerate",
+                    "24",
+                    "-i",
+                    inputpath,
+                    "-pix_fmt",
+                    "yuva420p",
+                    "-start_number",
+                    startNum,
+                ]
+                if inputExt.lower() == ".exr":
+                    conversionArgs += [
+                        "-vf",
+                        self.core.media.getFFmpegTransferFilter("linear", "iec61966-2-1"),
+                    ]
+
+                conversionArgs += [outputpath, "-y"]
                 nProc = subprocess.Popen(
-                    [
-                        ffmpegPath,
-                        "-start_number",
-                        startNum,
-                        "-framerate",
-                        "24",
-                        "-apply_trc",
-                        "iec61966_2_1",
-                        "-i",
-                        inputpath,
-                        "-pix_fmt",
-                        "yuva420p",
-                        "-start_number",
-                        startNum,
-                        outputpath,
-                        "-y",
-                    ],
+                    conversionArgs,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )

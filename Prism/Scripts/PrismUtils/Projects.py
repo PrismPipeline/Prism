@@ -38,6 +38,7 @@ import os
 import sys
 import logging
 import shutil
+import errno
 import platform
 import time
 import fnmatch
@@ -806,7 +807,10 @@ class Projects(object):
         envVars = self.getProjectEnvironment()
         for envVar in envVars:
             self.environmentVariables.append(envVar)
-            os.environ[envVar["key"]] = envVar["value"]
+            key = envVar["key"].strip()
+            os.environ[key] = envVar["value"]
+            if key == "PRISM_LOG_FILE":
+                self.core.updateLogging()
 
         self.core.callback(name="updatedEnvironmentVars", args=["refreshProject", self.environmentVariables])
 
@@ -1617,6 +1621,8 @@ class Projects(object):
     @err_catcher(name=__name__)
     def createProjectStructure(self, path: str, entity: Dict[str, Any]) -> bool:
         """Recursively create project folder structure.
+
+        On macOS, unsupported file metadata is skipped with a warning.
         
         Args:
             path: Base path for structure
@@ -1638,10 +1644,24 @@ class Projects(object):
         for childEntity in entity["children"]:
             if "children" in childEntity:
                 folderPath = os.path.join(path, childEntity["name"])
-                self.createProjectStructure(folderPath, childEntity)
+                if not self.createProjectStructure(folderPath, childEntity):
+                    return False
             else:
                 try:
-                    shutil.copy2(childEntity["path"], path)
+                    source = childEntity["path"]
+                    target = os.path.join(path, os.path.basename(source))
+                    shutil.copyfile(source, target)
+                    try:
+                        shutil.copystat(source, target)
+                    except OSError as e:
+                        if platform.system() != "Darwin" or e.errno != errno.EINVAL:
+                            raise
+
+                        shutil.copymode(source, target)
+                        logger.warning(
+                            "Could not preserve file metadata while creating project: %s -> %s: %s",
+                            source, target, e,
+                        )
                 except PermissionError:
                     if os.path.normpath(childEntity["path"]) == os.path.normpath(path):
                         continue
@@ -2554,6 +2574,9 @@ class Projects(object):
             addProjectPath: Whether to add project_path to context. Defaults to True.
             fillContextKeys: Whether to fill keys from context. Defaults to True.
             fallback: Fallback for unresolved keys. Defaults to None.
+
+        Expanded global/local project roots are literal paths, so their @
+        characters are not interpreted as template delimiters.
             
         Returns:
             List of resolved path strings
@@ -2589,7 +2612,8 @@ class Projects(object):
 
         newPaths = []
         for path in paths:
-            resolvedPaths = [""]
+            projectPath, path = self._splitProjectPath(path, context)
+            resolvedPaths = [projectPath]
             pieces = path.split("@")
             for idx, piece in enumerate(pieces):
                 if not piece:
@@ -2699,9 +2723,36 @@ class Projects(object):
 
         return paths
 
+    def _splitProjectPath(self, path: str, context: Optional[Dict] = None) -> Tuple[str, str]:
+        """Separate a literal project-root prefix from the template to parse.
+        
+        Args:
+            path: The full path string to split
+            context: Optional context dictionary for project path resolution
+
+        Returns:
+            A tuple containing the project root prefix and the remaining template path
+        """
+        projectPaths = [
+            (context or {}).get("project_path"),
+            getattr(self.core, "projectPath", None),
+            getattr(self.core, "localProjectPath", None),
+        ]
+        projectPaths = [
+            projectPath.rstrip("\\/") for projectPath in projectPaths
+            if isinstance(projectPath, str) and projectPath
+        ]
+        normalizedPath = os.path.normcase(path).replace("\\", "/")
+        for projectPath in sorted(projectPaths, key=len, reverse=True):
+            normalizedRoot = os.path.normcase(projectPath).replace("\\", "/")
+            if normalizedPath == normalizedRoot or normalizedPath.startswith(normalizedRoot + "/"):
+                return path[:len(projectPath)], path[len(projectPath):]
+
+        return "", path
+
     @err_catcher(name=__name__)
     def getTemplateKeys(self, template: str) -> List[str]:
-        """Extract all keys from a template path.
+        """Extract template keys, ignoring literal global/local project roots.
         
         Args:
             template: Template path string with @key@ placeholders
@@ -2709,6 +2760,7 @@ class Projects(object):
         Returns:
             List of key names (without @ symbols)
         """
+        projectPath, template = self._splitProjectPath(template)
         return template.split("@")[1::2]
 
     @err_catcher(name=__name__)
@@ -2726,6 +2778,7 @@ class Projects(object):
         template = self.resolveStructurePath(template, context=context, addProjectPath=False, fillContextKeys=False)[0]
         template = os.path.normpath(template)
         path = os.path.normpath(path)
+        projectPath, template = self._splitProjectPath(template, context)
         keys = self.getTemplateKeys(template)
         extKey = "@extension@"
         if template.endswith(extKey) and template[:-len(extKey)][-1] != ".":
@@ -2752,6 +2805,7 @@ class Projects(object):
             rePath = rePath.replace(re.escape("@%s@" % key), reval, 1)
             usedKeys.append(key)
 
+        rePath = re.escape(projectPath) + rePath
         try:
             rmatch = re.match(rePath, path, re.IGNORECASE)
         except re.error as e:
@@ -2808,12 +2862,13 @@ class Projects(object):
             List of dictionaries containing extracted key values and 'path'
         """
         template = os.path.normpath(template)
+        projectPath, template = self._splitProjectPath(template)
         keys = self.getTemplateKeys(template)
         globPath = template
         for key in keys:
             globPath = globPath.replace("@%s@" % key, "*")
 
-        globPath = self.espaceBrackets(globPath)
+        globPath = self.espaceBrackets(projectPath + globPath)
         matches = glob.glob(globPath)
 
         extKey = "@extension@"
@@ -2840,6 +2895,7 @@ class Projects(object):
             rePath = rePath.replace(re.escape("@%s@" % key), reval, 1)
             usedKeys.append(key)
 
+        rePath = re.escape(projectPath) + rePath
         if self.core.prism1Compatibility:
             if "(?P<sequence>.*)-(?P<shot>.*)" in rePath:
                 rePath = rePath.replace("(?P<sequence>.*)-(?P<shot>.*)", "(?P<sequence>[^-]+)-(?P<shot>.*)")

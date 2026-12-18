@@ -36,7 +36,10 @@ from __future__ import annotations
 
 import os
 import sys
+import os
 import logging
+import tempfile
+import uuid
 from typing import Optional, Any
 
 from qtpy.QtCore import *
@@ -49,11 +52,151 @@ from PrismUtils.Decorators import err_catcher
 logger = logging.getLogger(__name__)
 
 
+def showCaptureError(core: Any, message: str) -> None:
+    logger.warning(message)
+    if os.getenv("PRISM_SHOW_SCREENSHOT_WARNING", "1") == "1":
+        core.popup(message, title="Screen capture failed")
+
+
+def grabScreenAreaPortal() -> Optional[QPixmap]:
+    """Capture through the desktop portal, returning None on user cancellation.
+
+    The desktop manages selection and permissions instead of Prism's overlays.
+    Portal images are loaded without deleting files owned by the portal.
+    """
+    from qtpy.QtDBus import QDBusConnection, QDBusMessage
+
+    bus = QDBusConnection.sessionBus()
+    if not bus.isConnected():
+        raise RuntimeError("No connection to the session D-Bus.")
+
+    service = "org.freedesktop.portal.Desktop"
+    requestInterface = "org.freedesktop.portal.Request"
+    token = "prism_screenshot_" + uuid.uuid4().hex
+    sender = bus.baseService().lstrip(":").replace(".", "_")
+    path = "/org/freedesktop/portal/desktop/request/%s/%s" % (sender, token)
+    loop = QEventLoop()
+    result = {}
+
+    class Receiver(QObject):
+        @Slot("uint", "QVariantMap")
+        def response(self, code: int, values: dict) -> None:
+            result.update(code=code, values=values)
+            loop.quit()
+
+    receiver = Receiver()
+    slot = SLOT("response(uint,QVariantMap)")
+    if not bus.connect(service, path, requestInterface, "Response", receiver, slot):
+        raise RuntimeError("Could not subscribe to the screenshot portal response.")
+
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(loop.quit)
+    requestStarted = False
+    try:
+        message = QDBusMessage.createMethodCall(
+            service, "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Screenshot", "Screenshot",
+        )
+        # Qt wraps values in this dictionary as variants automatically.
+        message.setArguments(["", {"handle_token": token, "interactive": True}])
+        reply = bus.call(message)
+        if reply.type() == QDBusMessage.ErrorMessage:
+            raise RuntimeError("%s: %s" % (reply.errorName(), reply.errorMessage()))
+
+        arguments = reply.arguments()
+        if not arguments or not hasattr(arguments[0], "path"):
+            raise RuntimeError("The screenshot portal returned an invalid request handle.")
+        requestStarted = True
+        returnedPath = arguments[0].path()
+        if returnedPath != path:
+            bus.disconnect(service, path, requestInterface, "Response", receiver, slot)
+            path = returnedPath
+            if not bus.connect(service, path, requestInterface, "Response", receiver, slot):
+                raise RuntimeError("Could not subscribe to the screenshot portal response.")
+
+        timer.start(120000)
+        if not result:
+            loop.exec_()
+        if not result:
+            raise RuntimeError("Timed out waiting for the screenshot portal.")
+
+        if result["code"] == 1:
+            return None
+        if result["code"] != 0:
+            raise RuntimeError("The screenshot portal failed (response %s)." % result["code"])
+
+        uri = result["values"].get("uri")
+        if not isinstance(uri, str):
+            raise RuntimeError("The screenshot portal did not return an image URI.")
+        url = QUrl(uri)
+        if not url.isLocalFile() or not url.toLocalFile():
+            raise RuntimeError("The screenshot portal did not return a local image URI.")
+        pixmap = QPixmap(url.toLocalFile())
+        if pixmap.isNull():
+            raise RuntimeError("Could not load the screenshot portal image: %s" % url.toLocalFile())
+        return pixmap
+    finally:
+        timer.stop()
+        if requestStarted and not result:
+            close = QDBusMessage.createMethodCall(service, path, requestInterface, "Close")
+            reply = bus.call(close)
+            if reply.type() == QDBusMessage.ErrorMessage:
+                logger.warning("Could not close screenshot portal request: %s", reply.errorMessage())
+        bus.disconnect(service, path, requestInterface, "Response", receiver, slot)
+
+
+def grabScreenAreaSpectacle() -> Optional[QPixmap]:
+    """Capture a KDE region with Spectacle, returning None on cancellation.
+
+    Spectacle must be on PATH. Qt remains responsive during selection, and
+    Prism owns and removes the temporary PNG after loading it.
+    """
+    with tempfile.TemporaryDirectory(prefix="prism_screenshot_") as tempDir:
+        filename = os.path.join(tempDir, "preview.png")
+        process = QProcess()
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        process.finished.connect(loop.quit)
+        process.errorOccurred.connect(loop.quit)
+        try:
+            timer.start(120000)
+            process.start("spectacle", ["-r", "-b", "-n", "-o", filename])
+            if process.state() != QProcess.NotRunning:
+                loop.exec_()
+
+            if process.error() != QProcess.UnknownError:
+                raise RuntimeError("Spectacle failed: %s" % process.errorString())
+            if process.state() != QProcess.NotRunning:
+                raise RuntimeError("Timed out waiting for Spectacle.")
+            if process.exitStatus() != QProcess.NormalExit or process.exitCode() != 0:
+                details = bytes(process.readAllStandardError()).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    "Spectacle failed (exit code %s). %s" % (process.exitCode(), details)
+                )
+
+            # Cancelling the region selection exits normally without saving.
+            if not os.path.exists(filename):
+                return None
+            pixmap = QPixmap(filename)
+            if pixmap.isNull():
+                raise RuntimeError("Could not load the Spectacle screenshot.")
+            return pixmap
+        finally:
+            timer.stop()
+            if process.state() != QProcess.NotRunning:
+                process.kill()
+                if not process.waitForFinished(5000):
+                    raise RuntimeError("Could not stop the Spectacle screenshot process.")
+
+
 class ScreenShotOverlay(QWidget):
     """A transparent selection overlay constrained to one physical screen."""
 
     def __init__(self, screenshot: "ScreenShot", screen: QScreen) -> None:
-        super(ScreenShotOverlay, self).__init__()
+        super(ScreenShotOverlay, self).__init__(screenshot)
         self.screenshot = screenshot
         self.screen = screen
 
@@ -64,6 +207,7 @@ class ScreenShotOverlay(QWidget):
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.SplashScreen
         )
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
 
     def mousePressEvent(self, event: Any) -> None:
         self.screenshot.beginSelection(self.mapToGlobal(event.pos()))
@@ -115,13 +259,16 @@ class ScreenShot(QDialog):
         overlays (list[ScreenShotOverlay]): Per-screen overlay windows
     """
 
-    def __init__(self, core: Any) -> None:
+    def __init__(self, core: Any, parent: Optional[QWidget] = None) -> None:
         """Initialize ScreenShot capture dialog.
         
         Args:
             core: PrismCore instance
+            parent: Owning dialog, defaulting to the active modal widget
         """
-        super(ScreenShot, self).__init__()
+        if parent is None:
+            parent = QApplication.activeModalWidget()
+        super(ScreenShot, self).__init__(parent)
         self.core = core
 
         self.imgmap = None
@@ -197,15 +344,19 @@ class ScreenShot(QDialog):
                         "the image into Prism."
                         "\nIf available, you can also try Prism in an X11/Xorg session."
                     )
-                if os.getenv("PRISM_SHOW_SCREENSHOT_WARNING", "1") == "1":
-                    self.core.popup(msg, title="Screen capture failed")
-                else:
-                    logger.debug(msg)
+                showCaptureError(self.core, msg)
 
     def exec_(self) -> int:
         self.eventLoop = QEventLoop()
         for overlay in self.overlays:
             overlay.show()
+        if self.overlays:
+            focusedOverlay = next(
+                (overlay for overlay in self.overlays if overlay.geometry().contains(QCursor.pos())),
+                self.overlays[0],
+            )
+            focusedOverlay.activateWindow()
+            focusedOverlay.setFocus()
         return self.eventLoop.exec_()
 
     def close(self) -> bool:
@@ -216,15 +367,54 @@ class ScreenShot(QDialog):
         return super(ScreenShot, self).close()
 
 
-def grabScreenArea(core: Any) -> Optional[QPixmap]:
+def grabScreenArea(core: Any, parent: Optional[QWidget] = None) -> Optional[QPixmap]:
     """Show screenshot tool to capture screen area.
+
+    GNOME Wayland sessions use the desktop portal's selection and consent UI,
+    including when Qt is running through XWayland. KDE Linux sessions use
+    Spectacle's region selection. Other sessions use overlays.
     
     Args:
         core: Prism core instance
+        parent: Owning dialog, defaulting to the active modal widget
         
     Returns:
         Captured screen area as QPixmap or None if canceled or capture failed
     """
-    ss = ScreenShot(core)
-    ss.exec_()
-    return ss.imgmap
+    desktop = os.getenv("XDG_CURRENT_DESKTOP", "").upper().split(":")
+    wayland = (
+        os.getenv("XDG_SESSION_TYPE", "").lower() == "wayland"
+        or QApplication.platformName().lower().startswith("wayland")
+    )
+    if sys.platform.startswith("linux") and "KDE" in desktop:
+        try:
+            return grabScreenAreaSpectacle()
+        except (OSError, RuntimeError) as e:
+            showCaptureError(
+                core,
+                "Unable to capture the screen using Spectacle."
+                "\n\n%s\n\nCheck that Spectacle is installed and available on PATH. "
+                "You can also use your desktop's screenshot tool and import or paste "
+                "the image into Prism." % e,
+            )
+            return None
+
+    if sys.platform.startswith("linux") and wayland and "GNOME" in desktop:
+        try:
+            return grabScreenAreaPortal()
+        except (ImportError, RuntimeError) as e:
+            showCaptureError(
+                core,
+                "Unable to capture the screen using the desktop screenshot portal."
+                "\n\n%s\n\nCheck that xdg-desktop-portal and its GNOME backend are available. "
+                "You can also use your desktop's screenshot tool and import or paste "
+                "the image into Prism." % e,
+            )
+            return None
+
+    ss = ScreenShot(core, parent=parent)
+    try:
+        ss.exec_()
+        return ss.imgmap
+    finally:
+        ss.deleteLater()

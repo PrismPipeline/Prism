@@ -669,7 +669,15 @@ class Prism_Blender_Functions(object):
                         return
 
                 obj.select_set(select, view_layer=curlayer)
-                curlayer.objects.active = obj
+                try:
+                    curlayer.objects.active = obj
+                except AttributeError as e:
+                    # Blender blocks writes to the view layer in restricted contexts (e.g. drawing).
+                    # The selection is already applied, so the active object is optional here.
+                    if "Writing to ID classes in this context is not allowed" not in str(e):
+                        raise
+
+                    logger.debug(str(e))
 
     @err_catcher(name=__name__)
     def sm_export_addObjects(self, origin: Any, objects: Optional[List] = None) -> None:
@@ -721,7 +729,8 @@ class Prism_Blender_Functions(object):
         """Get currently selected nodes/objects.
         
         Returns:
-            List of selected objects and collections.
+            List of selected objects and collections, or scene objects when
+            Outliner selection is unavailable (for example in background mode).
         """
         if bpy.app.version < (4, 0, 0):
             objects = [
@@ -741,8 +750,15 @@ class Prism_Blender_Functions(object):
                         region=region,
                         screen=window.screen
                     ):
-                        ids = bpy.context.selected_ids
-                        objects = ids
+                        ids = getattr(bpy.context, "selected_ids", None)
+                        if ids is not None:
+                            objects = list(ids)
+                        else:
+                            objects = [
+                                o
+                                for o in bpy.context.scene.objects
+                                if self.getSelectObject(o)
+                            ]
                 else:
                     # No WINDOW region found, fallback to pre-4.0 approach
                     objects = [
@@ -916,6 +932,38 @@ class Prism_Blender_Functions(object):
             self.getGroups()[origin.getTaskname()].children.unlink(node)
 
     @err_catcher(name=__name__)
+    def getTrackedGroupNodes(self, group: Any) -> List:
+        """Get the nodes of a state collection and prune objects that are no longer in any scene.
+
+        Objects of linked collections can't be unlinked and are only skipped.
+
+        Args:
+            group: Blender collection used by a state.
+
+        Returns:
+            List of node dictionaries for the objects and child collections.
+        """
+        nodes = []
+        for obj in list(group.objects):
+            if not obj.users_scene:
+                try:
+                    group.objects.unlink(obj)
+                except RuntimeError as e:
+                    if "Could not (un)link the object" not in str(e):
+                        raise
+
+                    logger.debug(str(e))
+
+                continue
+
+            nodes.append(self.getNode(obj))
+
+        for obj in group.children:
+            nodes.append(self.getNode(obj))
+
+        return nodes
+
+    @err_catcher(name=__name__)
     def sm_export_updateObjects(self, origin: Any) -> None:
         """Update export objects list from collection.
         
@@ -925,19 +973,7 @@ class Prism_Blender_Functions(object):
         origin.nodes = []
         taskName = origin.getTaskname()
         if taskName in self.getGroups():
-            group = self.getGroups()[taskName]
-            nodes = []
-            for obj in group.objects:
-                if not obj.users_scene:
-                    group.objects.unlink(obj)
-                    continue
-
-                nodes.append(self.getNode(obj))
-
-            for obj in group.children:
-                nodes.append(self.getNode(obj))
-
-            origin.nodes = nodes
+            origin.nodes = self.getTrackedGroupNodes(self.getGroups()[taskName])
 
     @err_catcher(name=__name__)
     def sm_export_exportShotcam(self, origin: Any, startFrame: int, endFrame: int, outputName: str) -> None:
@@ -1299,7 +1335,8 @@ class Prism_Blender_Functions(object):
     def exportBlend(self, outputName: str, origin: Any, startFrame: int, endFrame: int, expNodes: List) -> str:
         """Export objects to Blend format.
         
-        Copies whole file or saves selection to new file.
+        Copies whole file or saves selection to new file. Selection exports
+        are canceled before scene changes if any selected node is missing.
         
         Args:
             outputName: Output file path.
@@ -1309,7 +1346,7 @@ class Prism_Blender_Functions(object):
             expNodes: Nodes to export.
         
         Returns:
-            Output file path.
+            Output file path or a cancellation message.
         """
         if origin.chb_wholeScene.isChecked():
             try:
@@ -1318,9 +1355,23 @@ class Prism_Blender_Functions(object):
                 self.core.popup("Couldn't copy blend file. Error:\n\n%s" % str(e))
 
         else:
+            if not expNodes:
+                return "Canceled: No objects or collections selected for blend export."
+
+            expObjects = []
+            for node in expNodes:
+                obj = self.getObject(node)
+                if obj is None:
+                    name = node["name"] if isinstance(node, dict) else node
+                    return (
+                        "Canceled: Object or collection \"%s\" no longer exists. "
+                        "Update the export state's object list and try again." % name
+                    )
+
+                expObjects.append(obj)
+
             origin.setLastPath(outputName)
             self.core.saveScene(prismReq=False)
-            expObjects = [self.getObject(x) for x in expNodes]
             for expObject in expObjects:
                 if expObject.bl_rna.identifier.upper() == "COLLECTION":
                     for obj in expObject.all_objects:
@@ -2810,7 +2861,7 @@ class Prism_Blender_Functions(object):
             origin: Import state instance. Defaults to None.
         
         Returns:
-            False if USD not supported, otherwise None.
+            False if USD is unsupported or Blender is drawing/rendering, otherwise None.
         """
         from _bpy import ops as _ops_module
         if bpy.app.version < (5, 1, 0):
@@ -2828,20 +2879,28 @@ class Prism_Blender_Functions(object):
             self.core.popup(msg)
             return False
 
-        if bpy.app.version < (4, 0, 0):
-            bpy.ops.wm.usd_import(
-                self.getOverrideContext(origin),
-                filepath=filepath,
-                set_frame_range=False,
-                import_usd_preview=True,
-            )
-        else:
-            with bpy.context.temp_override(**self.getOverrideContext(origin)):
+        try:
+            if bpy.app.version < (4, 0, 0):
                 bpy.ops.wm.usd_import(
+                    self.getOverrideContext(origin),
                     filepath=filepath,
                     set_frame_range=False,
                     import_usd_preview=True,
                 )
+            else:
+                with bpy.context.temp_override(**self.getOverrideContext(origin)):
+                    bpy.ops.wm.usd_import(
+                        filepath=filepath,
+                        set_frame_range=False,
+                        import_usd_preview=True,
+                    )
+        except RuntimeError as e:
+            if "modify blend data in this state (drawing/rendering)" not in str(e):
+                raise
+
+            msg = "Unable to import USD while Blender is drawing or rendering:\n\n%s\n\n%s\n\nTry importing again after Blender finishes drawing or rendering." % (filepath, e)
+            self.core.popup(msg)
+            return False
 
     @err_catcher(name=__name__)
     def importFile(self, importPath: str) -> Any:
@@ -2864,6 +2923,8 @@ class Prism_Blender_Functions(object):
     @err_catcher(name=__name__)
     def sm_import_importToApp(self, origin: Any, doImport: bool, update: bool, impFileName: str) -> Optional[Dict]:
         """Import file into Blender.
+
+        Track Blender's assigned collection name, which can differ for long names.
         
         Args:
             origin: Import state instance.
@@ -2937,19 +2998,19 @@ class Prism_Blender_Functions(object):
 
             if len(origin.nodes) > 0:
                 self.deselectObjects()
-                self.createGroups(name=origin.setName)
+                collection = self.getGroups().new(name=origin.setName)
+                origin.setName = collection.name
 
                 for node in origin.nodes:
                     obj = self.getObject(node)
                     if obj.bl_rna.identifier.upper() == "COLLECTION":
-                        children = self.getGroups()[origin.setName].children
+                        children = collection.children
                         if obj not in list(children):
                             children.link(obj)
 
                 for node in origin.nodes:
                     obj = self.getObject(node)
                     if obj.bl_rna.identifier.upper() != "COLLECTION":
-                        collection = self.getGroups()[origin.setName]
                         colls = [collection] + collection.children_recursive
                         curObjs = []
                         for col in colls:
@@ -3158,18 +3219,7 @@ class Prism_Blender_Functions(object):
         origin.nodes = []
         if origin.setName in self.getGroups() and origin.chb_trackObjects.isChecked():
             group = self.getGroups()[origin.setName]
-            nodes = []
-            for obj in group.objects:
-                if not obj.users_scene:
-                    group.objects.unlink(obj)
-                    continue
-
-                nodes.append(self.getNode(obj))
-
-            for child in group.children:
-                nodes.append(self.getNode(child))
-
-            origin.nodes = nodes
+            origin.nodes = self.getTrackedGroupNodes(group)
 
     @err_catcher(name=__name__)
     def sm_import_removeNameSpaces(self, origin: Any) -> None:

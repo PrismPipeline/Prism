@@ -3028,7 +3028,7 @@ class Prism_Houdini_Functions(object):
     def captureViewportThumbnail(self) -> Optional[QPixmap]:
         """Capture thumbnail from current viewport.
         
-        Renders the active scene viewer to a pixmap.
+        Renders the active scene viewer to a pixmap, skipping expired USD prims with a warning.
         
         Returns:
             QPixmap image of viewport, or None on failure
@@ -3053,7 +3053,16 @@ class Prism_Houdini_Functions(object):
             flip_options.outputToMPlay(False)
             flip_options.frameRange((frame, frame))
             flip_options.output(path)
-            scene.flipbook(scene.curViewport(), flip_options)
+            try:
+                scene.flipbook(scene.curViewport(), flip_options)
+            except RuntimeError as e:
+                message = str(e)
+                if not message.startswith("Used expired ") or " prim <" not in message:
+                    raise
+
+                logger.warning("Viewport thumbnail skipped because Houdini encountered an expired USD prim: %s", e)
+                return
+
             return self.core.media.getPixmapFromPath(path)
         except hou.OperationInterrupted:
             logger.debug("Viewport thumbnail capture was interrupted.")

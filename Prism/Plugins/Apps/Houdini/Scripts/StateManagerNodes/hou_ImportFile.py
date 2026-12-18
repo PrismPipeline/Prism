@@ -270,14 +270,33 @@ class ImportFileClass(object):
     def onNodeDeleted(self, event_type: Any, **kwargs: Any) -> None:
         """Handle Houdini node deletion event.
         
-        Automatically removes this import state when its associated node is deleted.
+        Removes this import state when its node is deleted, unless its tree item
+        has already been destroyed.
         
         Args:
             event_type: Event type from Houdini.
             **kwargs: Event data including deleted node.
         """
         if kwargs["node"] == self.node:
+            self.node = None
+            if not self.core.isObjectValid(self.state):
+                logger.debug("Skipping node deletion callback for a destroyed import state.")
+                return
+
             self.stateManager.deleteState(self.state, silent=True)
+
+    def destroyImportNode(self) -> None:
+        """Destroy an import node without deleting the state during replacement."""
+        node = self.node
+        if node is None:
+            return
+
+        self.node = None
+        try:
+            node.destroy()
+        except Exception:
+            self.node = node
+            raise
 
     @err_catcher(name=__name__)
     def connectEvents(self) -> None:
@@ -563,7 +582,7 @@ class ImportFileClass(object):
             True if import was successful.
         """
         try:
-            self.node.destroy()
+            self.destroyImportNode()
         except:
             pass
 
@@ -643,7 +662,7 @@ class ImportFileClass(object):
         if self.isPrismImportNode(self.node):
             self.importFile(importPath, taskName)
         else:
-            self.node.destroy()
+            self.destroyImportNode()
 
             tlSettings = [hou.frame()]
             tlSettings += hou.playbar.playbackRange()
@@ -728,7 +747,7 @@ class ImportFileClass(object):
             self.core.popup(msg)
             self.removeImportNetworkBox()
             try:
-                self.node.destroy()
+                self.destroyImportNode()
             except:
                 pass
 
@@ -829,7 +848,7 @@ class ImportFileClass(object):
         """
         if self.node is not None:
             try:
-                self.node.destroy()
+                self.destroyImportNode()
             except:
                 pass
 
@@ -1338,13 +1357,23 @@ class ImportFileClass(object):
             ):
                 return
 
+        try:
+            geometry = self.fileNode.geometry()
+        except hou.OperationFailed as e:
+            self.core.popup("Cannot remove namespaces because the imported geometry could not be cooked:\n\n%s" % e)
+            return
+
+        if geometry is None:
+            self.core.popup("Cannot remove namespaces because the import node has no geometry. Check the source file and node errors, then retry.")
+            return
+
+        groups = geometry.primGroups()
         renameNode = self.fileNode.createOutputNode(
             "grouprename", "RemoveMayaNameSpaces"
         )
         for i in outputCons:
             i.outputNode().setInput(i.inputIndex(), renameNode, 0)
 
-        groups = renameNode.geometry().primGroups()
         renames = 0
         for idx, val in enumerate(groups):
             groupName = val.name()

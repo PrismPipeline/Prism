@@ -143,6 +143,7 @@ class StateManager(QMainWindow, StateManager_ui.Ui_mw_StateManager):
 
         self.core = core
         self.core.parentWindow(self)
+        self.originalWidth = self.width()
         logger.debug("Initializing State Manager")
 
         self.setWindowTitle(
@@ -255,17 +256,6 @@ class StateManager(QMainWindow, StateManager_ui.Ui_mw_StateManager):
         self.activeList.setFocus()
         self.stateListToggled(self.gb_export, True)
         self.commentChanged(self.e_comment.text())
-
-        screen = self.core.getQScreenGeo()
-        if screen:
-            screenW = screen.width()
-            screenH = screen.height()
-            space = 100
-            if screenH < (self.height() + space):
-                self.resize(self.width(), screenH - space)
-
-            if screenW < (self.width() + space):
-                self.resize(screenW - space, self.height())
 
     @err_catcher(name=__name__)
     def loadStateTypeFromFile(self, filepath: str) -> Optional[type]:
@@ -495,6 +485,10 @@ class %s(QWidget, %s.%s, %s.%sClass):
         self.actionCheckImportVersions = QAction("Check for Available Import Updates", self)
         self.actionCheckImportVersions.triggered.connect(lambda: self.core.sanities.checkImportVersions(settings={"showSuccess": True}))
         self.menuAbout.addAction(self.actionCheckImportVersions)
+        self.actionSanityChecks = QAction("Sanity Checks...", self)
+        self.actionSanityChecks.triggered.connect(lambda: self.core.sanities.showValidation(
+            origin=self, targets=self.getValidationTargets(False, self.states)))
+        self.menuAbout.addAction(self.actionSanityChecks)
 
         self.ImportDelegate = ImportDelegate(self)
         self.tw_import.setItemDelegate(self.ImportDelegate)
@@ -699,7 +693,7 @@ class %s(QWidget, %s.%s, %s.%sClass):
 
     @err_catcher(name=__name__)
     def checkStateSettingsWidth(self) -> None:
-        """Check and adjust state settings panel width to fit content."""
+        """Fit state settings without growing beyond twice the initial width."""
         if not self.getCurrentItem(self.activeList):
             return
 
@@ -707,7 +701,9 @@ class %s(QWidget, %s.%s, %s.%sClass):
         availableWidth = self.sa_stateSettings.viewport().width()
         if availableWidth < stateSettingsWidth:
             newWidth = self.width() + stateSettingsWidth - availableWidth
-            self.resize(newWidth, self.height())
+            newWidth = min(newWidth, self.originalWidth * 2)
+            if newWidth > self.width():
+                self.resize(newWidth, self.height())
 
     @err_catcher(name=__name__)
     def stateChanged(self, activeList: Optional[QTreeWidget]) -> None:
@@ -1754,8 +1750,10 @@ QGroupBox::indicator:checked {
             self.saveStatesToScene()
 
     @err_catcher(name=__name__)
-    def deleteState(self, state: Optional[Any] = None, **kwargs: Any) -> None:
+    def deleteState(self, state: Optional[Any] = None, **kwargs: Any) -> Optional[bool]:
         """Delete a state or selected states.
+
+        A False preDelete result keeps the state and its parent folders.
         
         Args:
             state: State instance to delete, or None to delete selected
@@ -1770,15 +1768,22 @@ QGroupBox::indicator:checked {
             return
 
         self.finishedDeletionCallbacks = []
+        canceled = False
         for item in items:
-            for i in range(item.childCount()):
-                self.deleteState(item.child(i))
+            children = [item.child(i) for i in range(item.childCount())]
+            for child in children:
+                self.deleteState(child)
+            if item.childCount():
+                canceled = True
+                continue
 
             delKwargs = {"item": item}
             delKwargs.update(kwargs)
 
             try:
-                getattr(item.ui, "preDelete", lambda **kwargs: None)(**delKwargs)
+                if getattr(item.ui, "preDelete", lambda **kwargs: None)(**delKwargs) is False:
+                    canceled = True
+                    continue
             except:
                 pass
 
@@ -1823,6 +1828,8 @@ QGroupBox::indicator:checked {
         self.finishedDeletionCallbacks = []
         self.activeList.clearSelection()
         self.saveStatesToScene()
+        if canceled:
+            return False
 
     @err_catcher(name=__name__)
     def requestImportPaths(self) -> None:
@@ -1938,13 +1945,14 @@ QGroupBox::indicator:checked {
         self.activeList.setFocus()
 
     @err_catcher(name=__name__)
-    def importShotCam(self, shot: Optional[Dict[str, Any]] = None, quiet: bool = False, settings: Optional[Dict[str, Any]] = None) -> bool:
+    def importShotCam(self, shot: Optional[Dict[str, Any]] = None, quiet: bool = False, settings: Optional[Dict[str, Any]] = None, importPath: Optional[str] = None) -> bool:
         """Import camera from a shot.
         
         Args:
             shot: Shot dictionary (optional, prompts if None)
             quiet: If True, skip dialogs
             settings: Optional settings dict
+            importPath: Optional resolved camera product path.
 
         Returns:
             True if shotcam was imported successfully, False otherwise
@@ -1982,7 +1990,7 @@ QGroupBox::indicator:checked {
                 shot["department"] = os.getenv("PRISM_SHOTCAM_DEPARTMENT", "Layout")
                 shot["task"] = os.getenv("PRISM_SHOTCAM_TASK", "Cameras")
 
-            filepath = self.core.products.getLatestVersionpathFromProduct(
+            filepath = importPath or self.core.products.getLatestVersionpathFromProduct(
                 self.core.products.getShotcamProductName(), entity=shot
             )
             if not filepath:
@@ -2024,6 +2032,30 @@ QGroupBox::indicator:checked {
         except:
             pass
 
+    @err_catcher(name=__name__)
+    def fitWindowToScreen(self) -> None:
+        """Keep the window frame and title bar inside its screen's work area."""
+        if self.isMaximized() or self.isFullScreen():
+            return
+
+        screen = self.screen() or QApplication.primaryScreen()
+        if not screen:
+            return
+
+        available = screen.availableGeometry()
+        frame = self.frameGeometry()
+        frameWidth = max(0, frame.width() - self.width())
+        frameHeight = max(0, frame.height() - self.height())
+        width = min(self.width(), max(1, available.width() - frameWidth - 100))
+        height = min(self.height(), max(1, available.height() - frameHeight - 100))
+        self.resize(width, height)
+
+        frame = self.frameGeometry()
+        x = max(available.left(), min(frame.left(), available.right() - frame.width() + 1))
+        y = max(available.top(), min(frame.top(), available.bottom() - frame.height() + 1))
+        if x != frame.left() or y != frame.top():
+            self.move(x, y)
+
     def showEvent(self, event: Any) -> None:
         """Handle window show event.
         
@@ -2036,6 +2068,7 @@ QGroupBox::indicator:checked {
         QTimer.singleShot(0, self.checkStateSettingsWidth)
         self.b_publish.setMinimumWidth(self.b_publish.width())
         self.core.callback("onStateManagerShow", args=[self])
+        QTimer.singleShot(0, self.fitWindowToScreen)
 
     @err_catcher(name=__name__)
     def loadStates(self, stateText: Optional[str] = None) -> None:
@@ -2754,6 +2787,10 @@ QGroupBox::indicator:checked {
                 sanityResult = self.runSantityChecks(executeState)
                 if not sanityResult:
                     return
+            else:
+                from PrismUtils.SanityChecks import ValidationReport
+                self.core.sanities.lastReport = ValidationReport(complete=True, bypassed=True)
+                logger.info("Publish sanity checks were explicitly bypassed.")
 
             details = {}
             if self.description != "":
@@ -2818,6 +2855,7 @@ QGroupBox::indicator:checked {
             result = self.core.callback(name="prePublish", args=[self])
             for res in result:
                 if isinstance(res, dict) and res.get("cancel", False):
+                    self.core.callback(name="onPublishCanceled", args=[self])
                     return
 
         if executeState:
@@ -3252,15 +3290,56 @@ QGroupBox::indicator:checked {
         return warnDlg.exec_() == QDialog.Accepted
 
     @err_catcher(name=__name__)
-    def runSantityChecks(self, executeState: bool) -> List[Dict[str, Any]]:
+    def runSantityChecks(self, executeState: bool) -> bool:
         """Run sanity checks before state execution.
         
         Args:
             executeState: Whether to execute state warnings/errors
             
         Returns:
-            List of check result dictionaries
+            Whether preflight permits execution.
         """
+        self.core.sanities.lastReport = None
+        try:
+            settings = self.core.sanities.getValidationSettings()
+        except ValueError as error:
+            logger.error("Invalid sanity check settings: %s", error)
+            if self.core.uiAvailable:
+                self.core.popup("Invalid sanity check settings:\n%s" % error)
+
+            return False
+
+        if settings.get("enabled", False) and not executeState:
+            targets = self.getValidationTargets(executeState)
+            def collect():
+                results = []
+                for target in targets:
+                    result = target.ui.preExecuteState()
+                    if result is None:
+                        message = "State preflight failed: %s" % target.text(0)
+                        logger.error(message)
+                        self.core.popup(message)
+                        return None
+
+                    results.append(result)
+
+                return results
+
+            if self.core.uiAvailable and "silent" not in self.core.prismArgs:
+                return self.core.sanities.showValidation(
+                    origin=self, targets=targets, trigger="publish", legacy=collect)
+
+            report = self.core.sanities.runValidation(
+                settings=settings, origin=self, targets=targets, trigger="publish", legacy=collect)
+            if not report.can_continue(settings):
+                return False
+
+            if report.requires_acknowledgement and settings.get("warningPolicy", "acknowledge") == "acknowledge":
+                logger.warning("Publish needs warning acknowledgement; set warningPolicy to continue for unattended execution.")
+                return False
+
+            return True
+
         result = []
         dependencyPaths = []
         validateExtFiles = os.getenv("PRISM_VALIDATE_EXTERNAL_FILES", "1") == "1"
@@ -3358,24 +3437,10 @@ QGroupBox::indicator:checked {
         if len(result) > 0:
             warnings.append(["", result])
 
-        if executeState:
-            for idx in range(self.tw_export.topLevelItemCount()):
-                curState = self.tw_export.topLevelItem(idx)
-                if curState.ui.className == "Folder" or id(curState) in set([id(s) for s in self.execStates]):
-                    if curState.ui.className == "Folder":
-                        warnings += curState.ui.preExecuteState(states=self.execStates)
-                    else:
-                        warnings.append(curState.ui.preExecuteState())
-        else:
-            for idx in range(self.tw_export.topLevelItemCount()):
-                curState = self.tw_export.topLevelItem(idx)
-                if curState.checkState(0) == Qt.Checked and curState in set(
-                    self.execStates
-                ):
-                    if curState.ui.className == "Folder":
-                        warnings += curState.ui.preExecuteState()
-                    else:
-                        warnings.append(curState.ui.preExecuteState())
+        stateWarnings = self.collectLegacyStateChecks(executeState)
+        if stateWarnings is None:
+            return False
+        warnings += stateWarnings
 
         displayWarnings = [
             (
@@ -3407,6 +3472,79 @@ QGroupBox::indicator:checked {
                 logger.warning(warnString)
 
         return True
+
+    @err_catcher(name=__name__)
+    def getValidationTargets(self, executeState: bool, states: Optional[List[Any]] = None) -> List[Any]:
+        """Get the validation targets for the given execution state.
+
+        Args:
+            executeState: Whether to consider states marked for execution
+            states: Optional list of states to consider; defaults to self.execStates
+
+        Returns:
+            List of states that are validation targets
+        """
+
+        requested = self.execStates if states is None else states
+        targets = []
+        def visit(state):
+            if state.ui.className != "Folder":
+                targets.append(state)
+                return
+
+            for index in range(state.childCount()):
+                child = state.child(index)
+                if (executeState or child.checkState(0) == Qt.Checked) and (
+                        child.ui.className == "Folder" or child in requested):
+                    visit(child)
+
+        for index in range(self.tw_export.topLevelItemCount()):
+            state = self.tw_export.topLevelItem(index)
+            if executeState:
+                if state.ui.className == "Folder" or state in requested:
+                    visit(state)
+
+            elif state.checkState(0) == Qt.Checked and state in requested:
+                visit(state)
+
+        return targets
+
+    @err_catcher(name=__name__)
+    def collectLegacyStateChecks(self, executeState: bool) -> Optional[List[Any]]:
+        """Collect legacy state checks for the given execution state.
+
+        Args:
+            executeState: Whether to consider states marked for execution
+
+        Returns:
+            List of warnings if checks are collected successfully, None if preflight fails
+        """
+
+        warnings = []
+        for idx in range(self.tw_export.topLevelItemCount()):
+            state = self.tw_export.topLevelItem(idx)
+            if executeState:
+                if state.ui.className == "Folder":
+                    result = state.ui.preExecuteState(states=self.execStates)
+                elif state in self.execStates:
+                    result = [state.ui.preExecuteState()]
+                else:
+                    continue
+
+            elif state.checkState(0) == Qt.Checked and state in self.execStates:
+                result = state.ui.preExecuteState() if state.ui.className == "Folder" else [state.ui.preExecuteState()]
+            else:
+                continue
+
+            if result is None or any(entry is None for entry in result):
+                message = "State preflight failed: %s" % state.text(0)
+                logger.error(message)
+                self.core.popup(message)
+                return None
+
+            warnings.extend(result)
+
+        return warnings
 
     @err_catcher(name=__name__)
     def getFrameRangeTypeToolTip(self, rangeType: str) -> str:

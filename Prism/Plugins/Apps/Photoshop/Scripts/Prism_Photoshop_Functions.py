@@ -34,9 +34,11 @@
 
 import os
 import sys
+import time
 import platform
 import subprocess
 import logging
+import traceback
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from qtpy.QtCore import *
@@ -1248,7 +1250,20 @@ class Prism_Photoshop_Functions(object):
                         "Photoshop.TiffSaveOptions" + self.dispatchSuffix
                     )
 
-                self.psApp.Application.ActiveDocument.SaveAs(outputPath, options, True)
+                try:
+                    document = self.psApp.Application.ActiveDocument
+                    if isinstance(document, win32com.client.dynamic.CDispatch):
+                        # Photoshop can expose SaveAs as a property in dynamic COM dispatch.
+                        document._FlagAsMethod("SaveAs")
+                    document.SaveAs(outputPath, options, True)
+                except Exception as e:
+                    self.reportImageExportError(outputPath, e, {
+                        "extension": ext,
+                        "bitsPerChannel": bdepth,
+                        "saveOptions": type(options).__name__,
+                        "dispatchSuffix": self.dispatchSuffix,
+                    })
+                    return False
 
         else:
             if ext in [".exr"]:
@@ -1316,6 +1331,55 @@ class Prism_Photoshop_Functions(object):
                 self.executeAppleScript(scpt)
 
     @err_catcher(name=__name__)
+    def reportImageExportError(self, outputPath: str, error: Exception, settings: Dict[str, Any]) -> None:
+        """Warn the user about a failed image export and submit a diagnostic error report.
+
+        Args:
+            outputPath: File path that Photoshop failed to write
+            error: Exception raised by Photoshop
+            settings: Export settings used for the failed attempt
+        """
+        details = dict(settings)
+        details["outputPath"] = outputPath
+        details["outputFolderExists"] = os.path.isdir(os.path.dirname(outputPath))
+        details["outputFileExists"] = os.path.exists(outputPath)
+        try:
+            doc = self.psApp.Application.ActiveDocument
+        except Exception as docError:
+            details["activeDocument"] = "unavailable: %s" % docError
+        else:
+            for attr in ["Name", "FullName", "Mode", "Width", "Height", "Saved"]:
+                try:
+                    details["document." + attr] = getattr(doc, attr)
+                except Exception as attrError:
+                    details["document." + attr] = "unavailable: %s" % attrError
+
+        msg = "Photoshop failed to export the image:\n\n%s\n\n%s" % (
+            outputPath,
+            error,
+        )
+        self.core.popup(msg, severity="warning")
+
+        data = {"version": self.core.version}
+        versionStr = "\nCore: %s" % self.core.version
+        if getattr(self.core, "appPlugin", None):
+            data["appPlugin"] = self.core.appPlugin.pluginName
+            data["appPluginVersion"] = self.core.appPlugin.version
+            versionStr += "\nApp plugin: %s %s" % (data["appPlugin"], data["appPluginVersion"])
+
+        data["plugin"] = self.plugin.pluginName
+        data["pluginVersion"] = self.plugin.version
+        versionStr += "\nPlugin: %s %s" % (data["plugin"], data["pluginVersion"])
+        erStr = "%s ERROR - %s\n%s\n\nImage export failed. Export settings:\n%s\n\n%s" % (
+            time.strftime("%d/%m/%y %X"),
+            __name__,
+            versionStr,
+            "\n".join("%s: %s" % (key, details[key]) for key in sorted(details)),
+            traceback.format_exc(),
+        )
+        self.core.writeErrorLog(erStr, data=data)
+
+    @err_catcher(name=__name__)
     def isUsingMasterVersion(self) -> bool:
         """Check if master version should be updated.
         
@@ -1360,6 +1424,9 @@ class Prism_Photoshop_Functions(object):
         import tempfile
         path = tempfile.NamedTemporaryFile(suffix=".jpg").name
         self.exportImageToPath(path.replace("\\", "/"))
+        if not os.path.exists(path):
+            return None
+
         pm = self.core.media.getPixmapFromPath(path)
         try:
             os.remove(path)

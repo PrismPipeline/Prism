@@ -306,6 +306,10 @@ class ProjectSettings(QDialog, ProjectSettings_ui.Ui_dlg_ProjectSettings):
         self.sa_sceneBuilding.setFrameShape(QFrame.NoFrame)
         self.addTab(self.sa_sceneBuilding, "Scene Building")
 
+        projectPath = self.core.projects.getProjectFolderFromConfigPath(self.projectConfig) if self.projectConfig else None
+        self.w_sanityChecks = ProjectWidgets.SanityCheckSettings(self.core, projectPath, self)
+        self.addTab(self.w_sanityChecks, "Sanity Checks")
+
         self.w_states = QWidget()
         self.lo_states = QVBoxLayout(self.w_states)
 
@@ -511,11 +515,15 @@ class ProjectSettings(QDialog, ProjectSettings_ui.Ui_dlg_ProjectSettings):
             current: The newly selected category item
             prev: The previously selected category item (optional)
         """
+        if current is None:
+            return
         text = current.text()
         for idx in range(self.tw_settings.count()):
             tabtext = self.tw_settings.tabText(idx)
             if text == tabtext:
                 self.tw_settings.setCurrentIndex(idx)
+                if text == "Sanity Checks" and hasattr(self, "w_sanityChecks") and hasattr(self.w_sanityChecks, "registry"):
+                    self.w_sanityChecks.reloadChecks()
                 break
 
     @err_catcher(name=__name__)
@@ -1381,6 +1389,12 @@ class ProjectSettings(QDialog, ProjectSettings_ui.Ui_dlg_ProjectSettings):
             return
 
         cData = {"globals": {}}
+        if hasattr(self, "w_sanityChecks"):
+            try:
+                cData["sanityChecks"] = self.w_sanityChecks.getSettings()
+            except ValueError as error:
+                self.core.popup("Cannot save sanity check settings:\n\n%s" % error)
+                return
 
         cData["globals"]["project_name"] = self.e_curPname.text()
         cData["globals"]["uselocalfiles"] = self.chb_curPuseLocal.isChecked()
@@ -1472,7 +1486,7 @@ class ProjectSettings(QDialog, ProjectSettings_ui.Ui_dlg_ProjectSettings):
                 )
                 self.core.media.savePixmap(image, imagePath)
 
-            self.core.setConfig(data=cData, configPath=configPath, updateNestedData={"exclude": ["environmentVariables", "folder_structure", "jobEnvVars", "render_paths", "export_paths"]})
+            self.core.setConfig(data=cData, configPath=configPath, updateNestedData={"exclude": ["environmentVariables", "folder_structure", "jobEnvVars", "render_paths", "export_paths", "sanityChecks"]})
 
             if configPath == self.core.prismIni and not export:
                 self.core.projects.refreshLocalFiles()
@@ -1694,6 +1708,9 @@ class ProjectSettings(QDialog, ProjectSettings_ui.Ui_dlg_ProjectSettings):
 
         self.core.callback(name="preProjectSettingsLoad", args=[self, configData])
         gblData = configData.get("globals", {}) if configData else {}
+        if hasattr(self, "w_sanityChecks"):
+            self.w_sanityChecks.projectPath = prjPath
+            self.w_sanityChecks.loadSettings(configData.get("sanityChecks", {}) if configData else {})
 
         if prjPath:
             self.l_curPpath.setText(prjPath)
@@ -3755,6 +3772,8 @@ class SceneBuildingAppWidget(QGroupBox):
         self.tw_steps.customContextMenuRequested.connect(self._onContextMenu)
         self.tw_steps.itemDoubleClicked.connect(self._onItemDoubleClicked)
         self.tw_steps.installEventFilter(self)
+        self.tw_steps.model().rowsInserted.connect(self._restoreStepWidgets, Qt.QueuedConnection)
+        self.tw_steps.model().rowsMoved.connect(self._restoreStepWidgets, Qt.QueuedConnection)
 
         lo_content.addWidget(self.tw_steps)
 
@@ -3895,6 +3914,13 @@ class SceneBuildingAppWidget(QGroupBox):
             menu.addAction(placeholder)
 
         return menu
+
+    def _restoreStepWidgets(self) -> None:
+        """Restore missing Settings buttons after Qt finishes moving rows."""
+        for idx in range(self.tw_steps.topLevelItemCount()):
+            item = self.tw_steps.topLevelItem(idx)
+            if self.tw_steps.itemWidget(item, 3) is None:
+                self._setStepWidget(item)
 
     def _setStepWidget(self, item: QTreeWidgetItem) -> None:
         """Attach the Settings button widget to column 2 of a step item.
@@ -4107,7 +4133,15 @@ class SceneBuildingStepSettingsDlg(QDialog):
                     widget = QLineEdit(str(default) if default is not None else "")
 
                 self._settingWidgets.append((setting, widget))
-                form.addRow(label + ":", container if stype == "entities" else widget)
+                rowWidget = container if stype == "entities" else widget
+                extensions = self.core.callback(
+                    "onSceneBuildingStepSettingCreated", args=[self, setting, widget]
+                ) or []
+                for extension in extensions:
+                    if isinstance(extension, QWidget):
+                        rowWidget = extension
+
+                form.addRow(label + ":", rowWidget)
                 if stype == "entities" and setting.get("name") == "customEntities":
                     customCheckbox = next(
                         (w for s, w in self._settingWidgets if s.get("name") == "customEntitiesEnabled"),

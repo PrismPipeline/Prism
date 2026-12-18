@@ -4779,6 +4779,29 @@ else:
         if not isinstance(response, str):
             return False
 
+        if "Connection Server error" in response and "A task was canceled" in response:
+            return True
+
+        if (
+            "Connection Server error: POST " in response
+            and "/fs/folder/upload/file?" in response
+            and "returned InternalServerError" in response
+        ):
+            return True
+
+        if (
+            "Error: could not find Auxiliary submission file: " in response
+            and "(Deadline.Submission.DeadlineSubmissionException)" in response
+        ):
+            return True
+
+        if (
+            "Error: The task count of " in response
+            and " exceeds the global limit of " in response
+            and "(Deadline.Submission.DeadlineSubmissionException)" in response
+        ):
+            return True
+
         knownErrors = (
             "Could not connect to any of the specified Mongo DB servers defined in",
             "Failed to establish connection to",
@@ -4800,7 +4823,7 @@ else:
     ) -> str:
         """Core Deadline job submission function.
         
-        Writes job info and plugin info files, calls Deadline command line tool,
+        Writes UTF-8 job info and plugin info files, calls Deadline command line tool,
         and processes callbacks for all job submissions.
         
         Args:
@@ -4824,11 +4847,11 @@ else:
             if isinstance(res, dict) and res.get("cancel", False):
                 return "Execute Canceled: preSubmit_Deadline callback return False."
 
-        with open(arguments[0], "w") as fileHandle:
+        with open(arguments[0], "w", encoding="utf-8") as fileHandle:
             for i in jobInfos:
                 fileHandle.write("%s=%s\n" % (i, jobInfos[i]))
 
-        with open(arguments[1], "w") as fileHandle:
+        with open(arguments[1], "w", encoding="utf-8") as fileHandle:
             for i in pluginInfos:
                 fileHandle.write("%s=%s\n" % (i, pluginInfos[i]))
 
